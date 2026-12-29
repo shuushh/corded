@@ -1,0 +1,1485 @@
+import AppKit
+import Combine
+import FileProvider
+import Foundation
+import UniformTypeIdentifiers
+
+struct TransferProgressState: Equatable {
+    var isTransferring: Bool = false
+    var currentFileName: String = ""
+    var completedFiles: Int = 0
+    var totalFiles: Int = 0
+    var skippedDuplicates: Int = 0
+    var failedFiles: Int = 0
+    var currentFileBytes: Int64 = 0
+    var currentFileTotalBytes: Int64 = 1
+    var totalBytesTransferred: Int64 = 0
+    var speedMBps: Double = 0.0
+    var statusMessage: String = ""
+
+    var overallFraction: Double {
+        guard totalFiles > 0 else { return 0 }
+        let fileFraction = min(1.0, Double(currentFileBytes) / Double(max(currentFileTotalBytes, 1)))
+        return min(1.0, (Double(completedFiles) + fileFraction) / Double(totalFiles))
+    }
+}
+
+@MainActor
+final class TransferCoordinator: ObservableObject {
+    @Published var devices: [ConnectedDevice] = []
+    @Published var selectedDeviceID: String?
+    @Published var mediaItems: [MediaItem] = []
+    @Published var thumbnails: [String: NSImage] = [:]
+    @Published var videoDurations: [String: TimeInterval] = [:]
+    @Published var selectedItemIDs: Set<String> = []
+
+    @Published var filter: MediaFilter = .all
+    @Published var sortOption: MediaSortOption = .dateNewest
+    @Published var groupingMode: MediaGroupingMode = .yearAndMonth
+    @Published var selectedFolder: String? = nil // nil = All Media Folders
+    @Published var layoutMode: ViewLayoutMode = .grid
+    @Published var searchText: String = ""
+
+    @Published var useFasterADBMode: Bool = true {
+        didSet {
+            handleADBTurboToggleChanged()
+        }
+    }
+    @Published var adbState: ADBConnectionState = .mtpOnly {
+        didSet {
+            if oldValue != adbState {
+                signalFinderDomainRefresh()
+            }
+        }
+    }
+    @Published var showADBSetupCard: Bool = false
+
+    @Published var destinationURL: URL
+    @Published var duplicatePolicy: DuplicateResolutionPolicy = .skipMatchingOrRename
+    @Published var progress = TransferProgressState()
+    @Published var isRefreshingMedia: Bool = false
+    @Published var scanStatusText: String = ""
+    @Published var bannerNotice: String?
+    @Published var finderDomainStatus: String = "Connecting…"
+    @Published var finderCacheSummary: String = "Checking…"
+    @Published var finderCachedItemCount: Int = 0
+    @Published var finderCachedBytes: Int64 = 0
+    @Published var isClearingFinderCache: Bool = false
+    @Published var finderCacheActionMessage: String?
+
+    private let iPhoneManager = IPhoneDeviceManager()
+    private let androidManager = AndroidDeviceManager()
+
+    private var iPhoneDevices: [ConnectedDevice] = []
+    private var androidDevices: [ConnectedDevice] = []
+    private var mediaCacheByDevice: [String: [MediaItem]] = [:]
+    private var storageMetadataByDevice: [String: (model: String, serial: String, volumes: [DeviceStorageVolume], folders: [String])] = [:]
+    private var importedRecords: [SharedMediaRecord] = []
+
+    private var deviceRefreshTask: Task<Void, Never>?
+    private var finderRequestTask: Task<Void, Never>?
+    private var mediaScanTask: Task<Void, Never>?
+    private var scanCancelFlag = false
+    private var transferTask: Task<Void, Never>?
+    private var cancelRequested = false
+    private var securityScopedDestination: URL?
+    private var lastSyncedCatalogFingerprint: String = ""
+    private var inFlightThumbnailIDs: Set<String> = []
+    private var pendingAndroidThumbnailQueue: [MediaItem] = []
+    private var androidThumbnailWorkerTask: Task<Void, Never>?
+
+    private static let destinationBookmarkKey = "CordedDestinationBookmark"
+
+    init() {
+        self.destinationURL = SharedConstants.defaultDestinationURL
+
+        restoreSavedDestinationBookmark()
+        // Never leave destination pointing inside the hidden Library/Containers sandbox path
+        if destinationURL.path.contains("/Library/Containers/") {
+            destinationURL = SharedConstants.defaultDestinationURL
+        }
+        ensureDestinationDirectoryExists()
+        // Immediately mark host app active & signal FileProvider to yield USB ADB before scanning!
+        SharedConstants.setHostAppActiveMarker(true)
+        signalFinderDomainRefresh()
+        wireManagers()
+        registerFileProviderDomain()
+        purgeBridgeStagingAndLegacyMirror()
+        startMonitoringDevices()
+        startFinderRequestBridge()
+        Task { await refreshFinderCacheMetrics() }
+    }
+
+    // MARK: - Computed Properties
+
+    var selectedDevice: ConnectedDevice? {
+        devices.first(where: { $0.id == selectedDeviceID })
+    }
+
+    var filteredMediaItems: [MediaItem] {
+        let filtered = mediaItems.filter { item in
+            switch filter {
+            case .all: break
+            case .photos: if item.kind != .photo { return false }
+            case .videos: if item.kind != .video { return false }
+            }
+            if let folder = selectedFolder, !folder.isEmpty {
+                if item.folderName.caseInsensitiveCompare(folder) != .orderedSame {
+                    return false
+                }
+            }
+            if !searchText.isEmpty {
+                return item.filename.localizedCaseInsensitiveContains(searchText)
+            }
+            return true
+        }
+        return sortItems(filtered, by: sortOption)
+    }
+
+    private func sortItems(_ items: [MediaItem], by option: MediaSortOption) -> [MediaItem] {
+        switch option {
+        case .dateNewest:
+            return items.sorted {
+                if $0.creationDate != $1.creationDate { return $0.creationDate > $1.creationDate }
+                return $0.sanitizedFilename.localizedStandardCompare($1.sanitizedFilename) == .orderedAscending
+            }
+        case .dateOldest:
+            return items.sorted {
+                if $0.creationDate != $1.creationDate { return $0.creationDate < $1.creationDate }
+                return $0.sanitizedFilename.localizedStandardCompare($1.sanitizedFilename) == .orderedAscending
+            }
+        case .nameAscending:
+            return items.sorted {
+                $0.sanitizedFilename.localizedStandardCompare($1.sanitizedFilename) == .orderedAscending
+            }
+        case .nameDescending:
+            return items.sorted {
+                $0.sanitizedFilename.localizedStandardCompare($1.sanitizedFilename) == .orderedDescending
+            }
+        case .sizeLargest:
+            return items.sorted {
+                if $0.fileSize != $1.fileSize { return $0.fileSize > $1.fileSize }
+                return $0.creationDate > $1.creationDate
+            }
+        case .sizeSmallest:
+            return items.sorted {
+                if $0.fileSize != $1.fileSize { return $0.fileSize < $1.fileSize }
+                return $0.creationDate > $1.creationDate
+            }
+        case .kind:
+            return items.sorted {
+                if $0.kind != $1.kind {
+                    // Photos first, then Videos
+                    return $0.kind == .photo && $1.kind == .video
+                }
+                let extOrder = $0.fileExtension.localizedStandardCompare($1.fileExtension)
+                if extOrder != .orderedSame {
+                    return extOrder == .orderedAscending
+                }
+                return $0.creationDate > $1.creationDate
+            }
+        }
+    }
+
+    var photoCount: Int {
+        mediaItems.filter { $0.kind == .photo }.count
+    }
+
+    var videoCount: Int {
+        mediaItems.filter { $0.kind == .video }.count
+    }
+
+    var totalVisibleSizeText: String {
+        let total = filteredMediaItems.reduce(Int64(0)) { $0 + $1.fileSize }
+        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    }
+
+    var selectedTotalSizeText: String {
+        let total = filteredMediaItems
+            .filter { selectedItemIDs.contains($0.id) }
+            .reduce(Int64(0)) { $0 + $1.fileSize }
+        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    }
+
+    var abbreviatedDestinationPath: String {
+        SharedConstants.abbreviatedDisplayPath(for: destinationURL)
+    }
+
+    /// Groups visible media chronologically by Year (with nested Year + Month sections),
+    /// preserving the active macOS sort option within every year and month.
+    var yearGroups: [YearTimelineGroup] {
+        let calendar = Calendar.current
+        let visible = filteredMediaItems
+        let byYear = Dictionary(grouping: visible) { item in
+            calendar.component(.year, from: item.creationDate)
+        }
+
+        let ascending = (sortOption == .dateOldest)
+        let sortedYears = byYear.keys.sorted { ascending ? ($0 < $1) : ($0 > $1) }
+
+        return sortedYears.map { year in
+            let yearItems = sortItems(byYear[year] ?? [], by: sortOption)
+            let byMonth = Dictionary(grouping: yearItems) { item -> Date in
+                let comps = calendar.dateComponents([.year, .month], from: item.creationDate)
+                return calendar.date(from: comps) ?? item.creationDate
+            }
+            let sortedMonths = byMonth.keys.sorted { ascending ? ($0 < $1) : ($0 > $1) }
+            let monthSections = sortedMonths.map { monthDate in
+                TimelineSection(
+                    id: "\(year)-\(monthDate.timeIntervalSince1970)",
+                    date: monthDate,
+                    title: Self.monthYearFormatter.string(from: monthDate),
+                    items: sortItems(byMonth[monthDate] ?? [], by: sortOption)
+                )
+            }
+            return YearTimelineGroup(
+                year: year,
+                title: "\(year)",
+                items: yearItems,
+                months: monthSections
+            )
+        }
+    }
+
+    private static let monthYearFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "MMMM yyyy"
+        return df
+    }()
+
+    func toggleSelection(for items: [MediaItem]) {
+        let ids = Set(items.map(\.id))
+        if ids.isSubset(of: selectedItemIDs) {
+            selectedItemIDs.subtract(ids)
+        } else {
+            selectedItemIDs.formUnion(ids)
+        }
+    }
+
+    func areAllSelected(_ items: [MediaItem]) -> Bool {
+        let ids = Set(items.map(\.id))
+        return !ids.isEmpty && ids.isSubset(of: selectedItemIDs)
+    }
+
+    func toggleSelection(for section: TimelineSection) {
+        toggleSelection(for: section.items)
+    }
+
+    func isSectionFullySelected(_ section: TimelineSection) -> Bool {
+        areAllSelected(section.items)
+    }
+
+    func toggleSelection(for yearGroup: YearTimelineGroup) {
+        toggleSelection(for: yearGroup.items)
+    }
+
+    func isYearFullySelected(_ yearGroup: YearTimelineGroup) -> Bool {
+        areAllSelected(yearGroup.items)
+    }
+
+    func formattedDuration(for itemID: String) -> String? {
+        guard let seconds = videoDurations[itemID], seconds > 0 else { return nil }
+        let total = Int(seconds.rounded())
+        let hrs = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hrs > 0 {
+            return String(format: "%d:%02d:%02d", hrs, mins, secs)
+        }
+        return String(format: "%d:%02d", mins, secs)
+    }
+
+    // MARK: - Lifecycle
+
+    func shutdown() {
+        deviceRefreshTask?.cancel()
+        finderRequestTask?.cancel()
+        androidThumbnailWorkerTask?.cancel()
+        cancelMediaScan()
+        transferTask?.cancel()
+        iPhoneManager.stop()
+        androidManager.shutdownCleanly()
+        securityScopedDestination?.stopAccessingSecurityScopedResource()
+        // Mark host app inactive for Finder File Provider before quitting
+        SharedConstants.setHostAppActiveMarker(false)
+        SharedCatalogStore.save(.empty)
+        signalFinderDomainRefresh()
+    }
+
+    private func cancelMediaScan() {
+        scanCancelFlag = true
+        mediaScanTask?.cancel()
+        mediaScanTask = nil
+        isRefreshingMedia = false
+        scanStatusText = ""
+    }
+
+    private func wireManagers() {
+        iPhoneManager.onDevicesChanged = { [weak self] iphones in
+            Task { @MainActor in
+                self?.iPhoneDevices = iphones
+                self?.rebuildDeviceList()
+            }
+        }
+
+        iPhoneManager.onMediaUpdated = { [weak self] deviceID, items in
+            Task { @MainActor in
+                guard let self else { return }
+                self.mediaCacheByDevice[deviceID] = items
+                if self.selectedDeviceID == deviceID {
+                    self.mediaItems = items
+                }
+                self.syncSharedCatalogToFinder()
+            }
+        }
+
+        iPhoneManager.onThumbnailReceived = { [weak self] itemID, image in
+            Task { @MainActor in
+                self?.thumbnails[itemID] = image
+            }
+        }
+
+        androidManager.onADBStateChanged = { [weak self] state in
+            Task { @MainActor in
+                self?.adbState = state
+            }
+        }
+
+        androidManager.onADBAuthorizedDetected = { [weak self] entry in
+            Task { @MainActor in
+                guard let self else { return }
+                self.cancelMediaScan()
+                self.adbState = .authorized(serial: entry.serial, model: entry.model)
+                self.showADBSetupCard = false
+                self.bannerNotice = "ADB Turbo connected (\(entry.model.isEmpty ? entry.serial : entry.model)). Switched automatically from MTP."
+                await self.refreshAndroidDevices(forceReloadMedia: true)
+            }
+        }
+    }
+
+    private func startMonitoringDevices() {
+        // Gate ImageCaptureCore strictly on actual Apple USB mobile presence so ptpcamerad never hijacks Android MTP!
+        let hasAppleInitially = mtp_bridge_has_apple_mobile_usb_device()
+        iPhoneManager.syncUSBPresence(hasAppleMobileDevice: hasAppleInitially)
+
+        deviceRefreshTask = Task { [weak self] in
+            // Give CordedFileProvider a brief moment (~250ms) to release any standalone adb server on cold launch
+            try? await Task.sleep(nanoseconds: 250_000_000)
+
+            while !Task.isCancelled {
+                guard let self else { return }
+                SharedConstants.setHostAppActiveMarker(true)
+                let hasApple = await Task.detached(priority: .utility) {
+                    mtp_bridge_has_apple_mobile_usb_device()
+                }.value
+                self.iPhoneManager.syncUSBPresence(hasAppleMobileDevice: hasApple)
+
+                if !self.progress.isTransferring {
+                    if !self.isRefreshingMedia {
+                        await self.refreshAndroidDevices(forceReloadMedia: false)
+                    } else if self.useFasterADBMode && !self.adbState.isAuthorized {
+                        // Even while an MTP scan is running, keep checking ADB so an authorized
+                        // phone immediately upgrades to ADB Turbo without waiting for MTP to finish.
+                        let check = await self.androidManager.checkADBDevices()
+                        self.adbState = check.state
+                        if check.state.isAuthorized {
+                            self.cancelMediaScan()
+                            self.showADBSetupCard = false
+                            self.androidManager.stopADBPolling()
+                            await self.refreshAndroidDevices(forceReloadMedia: true)
+                        }
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    // MARK: - Device Discovery & ADB Turbo Mode
+
+    func refreshAllDevices() {
+        cancelMediaScan()
+        bannerNotice = nil
+        Task {
+            await refreshAndroidDevices(forceReloadMedia: true)
+            if let device = selectedDevice, device.kind == .iPhone {
+                mediaItems = iPhoneManager.mediaItems(for: device.id)
+            }
+        }
+    }
+
+    private func handleADBTurboToggleChanged() {
+        if useFasterADBMode {
+            Task { [weak self] in
+                guard let self else { return }
+                let live = await self.androidManager.checkADBDevices()
+                self.adbState = live.state
+                if live.state.isAuthorized {
+                    self.showADBSetupCard = false
+                    self.androidManager.stopADBPolling()
+                    self.cancelMediaScan()
+                    await self.refreshAndroidDevices(forceReloadMedia: true)
+                } else {
+                    self.showADBSetupCard = true
+                    self.androidManager.startADBPolling()
+                }
+            }
+        } else {
+            showADBSetupCard = false
+            androidManager.stopADBPolling()
+            cancelMediaScan()
+            Task { await refreshAndroidDevices(forceReloadMedia: true) }
+        }
+    }
+
+    func dismissADBSetupCard() {
+        showADBSetupCard = false
+        if !adbState.isAuthorized {
+            androidManager.stopADBPolling()
+        }
+    }
+
+    func selectFolder(_ folder: String?) {
+        selectedFolder = folder
+        guard let device = selectedDevice, device.kind == .android else { return }
+        // If user clicked a specific folder and we haven't scanned it yet (or want a focused scan), launch focused stream
+        if let folder, !mediaItems.contains(where: { $0.folderName.caseInsensitiveCompare(folder) == .orderedSame }) {
+            Task {
+                await loadMedia(for: device, force: true, folderFilter: folder)
+            }
+        }
+    }
+
+    func refreshAndroidDevices(forceReloadMedia: Bool) async {
+        let previousSelected = selectedDevice
+        let discovery = await androidManager.discoverAndroidDevices(preferADBTurbo: useFasterADBMode)
+        self.adbState = discovery.adbState
+
+        // Enrich detected Android devices with any previously inspected model/storage metadata
+        self.androidDevices = discovery.devices.map { dev in
+            var copy = dev
+            if let meta = storageMetadataByDevice[dev.id] {
+                if !meta.model.isEmpty { copy.name = meta.model; copy.model = meta.model }
+                if !meta.serial.isEmpty { copy.serial = meta.serial }
+                copy.storageVolumes = meta.volumes
+                copy.rootFolders = meta.folders
+            }
+            return copy
+        }
+
+        if discovery.adbState.isAuthorized {
+            self.showADBSetupCard = false
+            self.androidManager.stopADBPolling()
+        }
+
+        rebuildDeviceList()
+
+        if let prev = previousSelected, prev.kind == .android,
+           let newAndroid = androidDevices.first,
+           prev.id != newAndroid.id {
+            selectedDeviceID = newAndroid.id
+            selectedFolder = nil
+            await loadMedia(for: newAndroid, force: true)
+        } else if forceReloadMedia, let active = selectedDevice, active.kind == .android {
+            await loadMedia(for: active, force: true)
+        }
+    }
+
+    private func rebuildDeviceList() {
+        let combined = iPhoneDevices + androidDevices
+        self.devices = combined
+
+        if let currentID = selectedDeviceID, combined.contains(where: { $0.id == currentID }) {
+            // Keep current selection; if it has no media loaded yet and isn't scanning, kick off load
+            if let active = combined.first(where: { $0.id == currentID }),
+               active.kind == .android,
+               (mediaCacheByDevice[active.id]?.isEmpty ?? true),
+               !isRefreshingMedia,
+               storageMetadataByDevice[active.id] == nil {
+                Task { await loadMedia(for: active, force: false) }
+            }
+        } else if let first = combined.first {
+            selectedDeviceID = first.id
+            selectedFolder = nil
+            Task { await loadMedia(for: first, force: false) }
+        } else {
+            selectedDeviceID = nil
+            selectedFolder = nil
+            mediaItems = []
+            selectedItemIDs = []
+        }
+
+        syncSharedCatalogToFinder()
+    }
+
+    func selectDevice(_ device: ConnectedDevice) {
+        if selectedDeviceID != device.id {
+            cancelMediaScan()
+            selectedDeviceID = device.id
+            selectedFolder = nil
+            selectedItemIDs = []
+        }
+        Task {
+            await loadMedia(for: device, force: false)
+        }
+    }
+
+    func loadMedia(for device: ConnectedDevice, force: Bool, folderFilter: String? = nil) async {
+        if !force, folderFilter == nil, let cached = mediaCacheByDevice[device.id], !cached.isEmpty {
+            if selectedDeviceID == device.id {
+                mediaItems = cached
+            }
+            return
+        }
+
+        if device.kind == .iPhone {
+            let items = iPhoneManager.mediaItems(for: device.id)
+            mediaCacheByDevice[device.id] = items
+            if selectedDeviceID == device.id {
+                mediaItems = items
+            }
+            syncSharedCatalogToFinder()
+            return
+        }
+
+        cancelMediaScan()
+        scanCancelFlag = false
+        isRefreshingMedia = true
+        scanStatusText = "Connecting to Android storage…"
+        if folderFilter == nil {
+            mediaItems = []
+            mediaCacheByDevice[device.id] = []
+        }
+
+        // Step 1 (< 1s): Immediately inspect storage volumes, real device name, and folders
+        if device.transport == .mtpFallback, let bus = device.mtpBusLocation, let devNum = device.mtpDevNum {
+            do {
+                let info = try await androidManager.inspectMTPStorage(busLocation: bus, devNum: devNum)
+                storageMetadataByDevice[device.id] = (info.modelName, info.serial, info.volumes, info.rootFolders)
+                applyMetadata(for: device.id, model: info.modelName, serial: info.serial, volumes: info.volumes, folders: info.rootFolders)
+
+                if info.volumes.isEmpty {
+                    bannerNotice = "Your Android phone is connected but storage is locked. Unlock the phone and choose \"File Transfer\" in the USB notification."
+                    isRefreshingMedia = false
+                    scanStatusText = ""
+                    return
+                }
+                scanStatusText = "Scanning \(folderFilter ?? (info.rootFolders.first ?? "DCIM"))…"
+            } catch {
+                bannerNotice = error.localizedDescription
+                isRefreshingMedia = false
+                scanStatusText = ""
+                return
+            }
+        } else if device.transport == .adbTurbo {
+            let volumes = await androidManager.inspectADBStorage(serial: device.serial)
+            let folders = ["DCIM", "Pictures", "Movies", "Download"]
+            storageMetadataByDevice[device.id] = (device.name, device.serial, volumes, folders)
+            applyMetadata(for: device.id, model: device.name, serial: device.serial, volumes: volumes, folders: folders)
+            scanStatusText = "Listing media via ADB Turbo…"
+        }
+
+        // Step 2: Stream media batches directly into the UI so photos/videos appear within 1–2 seconds!
+        let targetDeviceID = device.id
+        var seenIDs = Set(mediaItems.map(\.id))
+
+        mediaScanTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.androidManager.streamMedia(
+                    for: device,
+                    folderFilter: folderFilter,
+                    isCancelled: { self.scanCancelFlag },
+                    onBatch: { batch in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.selectedDeviceID == targetDeviceID, !self.scanCancelFlag else { return }
+                            let fresh = batch.filter { seenIDs.insert($0.id).inserted }
+                            guard !fresh.isEmpty else { return }
+                            self.mediaItems.append(contentsOf: fresh)
+                            self.mediaItems.sort { $0.creationDate > $1.creationDate }
+                            self.mediaCacheByDevice[targetDeviceID] = self.mediaItems
+                            if let lastFolder = fresh.last?.folderName {
+                                self.scanStatusText = "Scanning \(lastFolder)… \(self.mediaItems.count) items found"
+                            }
+                        }
+                    }
+                )
+            } catch {
+                if !self.scanCancelFlag {
+                    self.bannerNotice = error.localizedDescription
+                }
+            }
+
+            if self.selectedDeviceID == targetDeviceID {
+                self.isRefreshingMedia = false
+                self.scanStatusText = ""
+                self.syncSharedCatalogToFinder()
+                // Kick off throttled real thumbnail extraction for the newest visible items
+                for item in self.filteredMediaItems.prefix(40) {
+                    self.loadThumbnailIfNeeded(for: item)
+                }
+            }
+        }
+    }
+
+    private func applyMetadata(
+        for deviceID: String,
+        model: String,
+        serial: String,
+        volumes: [DeviceStorageVolume],
+        folders: [String]
+    ) {
+        for idx in androidDevices.indices where androidDevices[idx].id == deviceID {
+            if !model.isEmpty {
+                androidDevices[idx].name = model
+                androidDevices[idx].model = model
+            }
+            if !serial.isEmpty {
+                androidDevices[idx].serial = serial
+            }
+            androidDevices[idx].storageVolumes = volumes
+            androidDevices[idx].rootFolders = folders
+        }
+        devices = iPhoneDevices + androidDevices
+    }
+
+    // MARK: - Thumbnails (ImageCaptureCore + Local AVAsset/QuickLook + Throttled MTP Queue)
+
+    func loadThumbnailIfNeeded(for item: MediaItem) {
+        guard thumbnails[item.id] == nil, !inFlightThumbnailIDs.contains(item.id) else { return }
+
+        // 1. If the file already exists in the destination folder, generate a crisp native
+        // AVAssetImageGenerator / QLThumbnailGenerator preview locally with zero USB traffic!
+        let localCandidate = destinationURL.appendingPathComponent(item.sanitizedFilename, isDirectory: false)
+        if FileManager.default.fileExists(atPath: localCandidate.path) {
+            inFlightThumbnailIDs.insert(item.id)
+            Task { [weak self] in
+                guard let self else { return }
+                let img = await LocalMediaThumbnailer.generateThumbnail(for: localCandidate, isVideo: item.kind == .video)
+                let duration = item.kind == .video ? await LocalMediaThumbnailer.extractVideoDuration(for: localCandidate) : nil
+                self.inFlightThumbnailIDs.remove(item.id)
+                if let img { self.thumbnails[item.id] = img }
+                if let duration { self.videoDurations[item.id] = duration }
+            }
+            return
+        }
+
+        // 2. Otherwise pull directly from the connected device
+        switch item.source {
+        case .iPhone:
+            inFlightThumbnailIDs.insert(item.id)
+            iPhoneManager.requestThumbnail(for: item)
+        case .androidMTP:
+            guard !isRefreshingMedia, !progress.isTransferring else { return }
+            inFlightThumbnailIDs.insert(item.id)
+            pendingAndroidThumbnailQueue.append(item)
+            startAndroidThumbnailWorkerIfNeeded()
+        case .androidADB:
+            // Pull crisp downsampled in-memory thumbnails for visible photos (<= 20 MB) over ADB Turbo
+            guard item.kind == .photo, item.fileSize > 0, item.fileSize <= 20_000_000,
+                  !isRefreshingMedia, !progress.isTransferring else { return }
+            inFlightThumbnailIDs.insert(item.id)
+            // Keep queue responsive to current viewport (cap backlog at 40 newest requests)
+            if pendingAndroidThumbnailQueue.count >= 40 {
+                let dropped = pendingAndroidThumbnailQueue.removeFirst()
+                inFlightThumbnailIDs.remove(dropped.id)
+            }
+            pendingAndroidThumbnailQueue.append(item)
+            startAndroidThumbnailWorkerIfNeeded()
+        }
+    }
+
+    private func startAndroidThumbnailWorkerIfNeeded() {
+        guard androidThumbnailWorkerTask == nil else { return }
+        androidThumbnailWorkerTask = Task { [weak self] in
+            defer { self?.androidThumbnailWorkerTask = nil }
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.isRefreshingMedia || self.progress.isTransferring {
+                    for queued in self.pendingAndroidThumbnailQueue {
+                        self.inFlightThumbnailIDs.remove(queued.id)
+                    }
+                    self.pendingAndroidThumbnailQueue.removeAll()
+                    return
+                }
+                guard !self.pendingAndroidThumbnailQueue.isEmpty else { return }
+                let item = self.pendingAndroidThumbnailQueue.removeFirst()
+                guard self.thumbnails[item.id] == nil else {
+                    self.inFlightThumbnailIDs.remove(item.id)
+                    continue
+                }
+
+                switch item.source {
+                case .androidMTP(let bus, let dev):
+                    if let objectID = item.mtpObjectID,
+                       let img = await self.androidManager.fetchMTPThumbnail(busLocation: bus, devNum: dev, objectID: objectID) {
+                        self.thumbnails[item.id] = img
+                    }
+                case .androidADB(let serial):
+                    if let remotePath = item.remotePath,
+                       let img = await self.androidManager.fetchADBPhotoThumbnail(serial: serial, remotePath: remotePath) {
+                        self.thumbnails[item.id] = img
+                    }
+                case .iPhone:
+                    break
+                }
+                self.inFlightThumbnailIDs.remove(item.id)
+            }
+        }
+    }
+
+    // MARK: - Selection Helpers
+
+    func toggleSelection(for item: MediaItem) {
+        if selectedItemIDs.contains(item.id) {
+            selectedItemIDs.remove(item.id)
+        } else {
+            selectedItemIDs.insert(item.id)
+        }
+    }
+
+    func selectAllVisible() {
+        selectedItemIDs = Set(filteredMediaItems.map(\.id))
+    }
+
+    func clearSelection() {
+        selectedItemIDs.removeAll()
+    }
+
+    // MARK: - Destination Folder Picker (Minimal Scoped Access)
+
+    func chooseDestinationFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Transfer Destination Folder"
+        panel.prompt = "Select Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = destinationURL
+
+        if panel.runModal() == .OK, let url = panel.url {
+            securityScopedDestination?.stopAccessingSecurityScopedResource()
+            destinationURL = url
+            saveDestinationBookmark(for: url)
+            ensureDestinationDirectoryExists()
+            syncSharedCatalogToFinder()
+        }
+    }
+
+    func revealDestinationInFinder() {
+        ensureDestinationDirectoryExists()
+        NSWorkspace.shared.activateFileViewerSelecting([destinationURL])
+    }
+
+    private func ensureDestinationDirectoryExists() {
+        try? FileManager.default.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+    }
+
+    private func saveDestinationBookmark(for url: URL) {
+        if let data = try? url.bookmarkData(
+            options: .withSecurityScope,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) {
+            UserDefaults.standard.set(data, forKey: Self.destinationBookmarkKey)
+        }
+    }
+
+    private func restoreSavedDestinationBookmark() {
+        guard let data = UserDefaults.standard.data(forKey: Self.destinationBookmarkKey) else { return }
+        var isStale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: .withSecurityScope,
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else { return }
+
+        if url.startAccessingSecurityScopedResource() {
+            securityScopedDestination = url
+            destinationURL = url
+        }
+    }
+
+    // MARK: - Batch Transfers (Atomic .part, Non-Overwriting, No Auto-Delete)
+
+    func copySelectedToMac() {
+        let targets = filteredMediaItems.filter { selectedItemIDs.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        startCopyToMac(items: targets)
+    }
+
+    func copyAllToMac() {
+        let targets = filteredMediaItems
+        guard !targets.isEmpty else { return }
+        startCopyToMac(items: targets)
+    }
+
+    func cancelTransfer() {
+        cancelRequested = true
+        transferTask?.cancel()
+        androidManager.cancelActiveADBTransfers()
+        progress.statusMessage = "Cancelling copy…"
+    }
+
+    func exportSingleItemForDrag(_ item: MediaItem) async -> URL? {
+        ensureDestinationDirectoryExists()
+        cancelMediaScan()
+        do {
+            let result = try await transferSingleItem(item, into: destinationURL) { _, _ in }
+            recordImportedItem(item, finalURL: result.finalURL)
+            return result.finalURL
+        } catch {
+            return nil
+        }
+    }
+
+    private func startCopyToMac(items: [MediaItem]) {
+        guard !progress.isTransferring else { return }
+        // Stop any background MTP scan so USB bandwidth goes 100% to file transfers
+        cancelMediaScan()
+        ensureDestinationDirectoryExists()
+
+        cancelRequested = false
+        bannerNotice = nil
+
+        progress = TransferProgressState(
+            isTransferring: true,
+            currentFileName: items.first?.sanitizedFilename ?? "",
+            completedFiles: 0,
+            totalFiles: items.count,
+            skippedDuplicates: 0,
+            failedFiles: 0,
+            currentFileBytes: 0,
+            currentFileTotalBytes: max(items.first?.fileSize ?? 1, 1),
+            totalBytesTransferred: 0,
+            speedMBps: 0.0,
+            statusMessage: "Copying to Mac…"
+        )
+
+        let destDir = destinationURL
+        let startTime = Date()
+
+        transferTask = Task { [weak self] in
+            guard let self else { return }
+            var cumulativeCompletedBytes: Int64 = 0
+
+            for (index, item) in items.enumerated() {
+                if self.cancelRequested || Task.isCancelled { break }
+
+                self.progress.currentFileName = item.sanitizedFilename
+                self.progress.currentFileBytes = 0
+                self.progress.currentFileTotalBytes = max(item.fileSize, 1)
+                self.progress.statusMessage = "Copying to Mac (\(index + 1) of \(items.count))…"
+
+                do {
+                    let result = try await self.transferSingleItem(item, into: destDir) { sent, total in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.progress.currentFileBytes = sent
+                            self.progress.currentFileTotalBytes = max(total, 1)
+                            let totalBytes = cumulativeCompletedBytes + sent
+                            self.progress.totalBytesTransferred = totalBytes
+                            let elapsed = max(Date().timeIntervalSince(startTime), 0.1)
+                            self.progress.speedMBps = (Double(totalBytes) / 1_048_576.0) / elapsed
+                        }
+                    }
+
+                    if result.skippedAsDuplicate {
+                        self.progress.skippedDuplicates += 1
+                    } else {
+                        cumulativeCompletedBytes += item.fileSize
+                        self.recordImportedItem(item, finalURL: result.finalURL)
+                    }
+                    // Populate crisp native AVAsset / QuickLook preview right after copying
+                    let copiedURL = result.finalURL
+                    let copiedItem = item
+                    Task { [weak self] in
+                        let thumb = await LocalMediaThumbnailer.generateThumbnail(for: copiedURL, isVideo: copiedItem.kind == .video)
+                        let dur = copiedItem.kind == .video ? await LocalMediaThumbnailer.extractVideoDuration(for: copiedURL) : nil
+                        if let thumb { self?.thumbnails[copiedItem.id] = thumb }
+                        if let dur { self?.videoDurations[copiedItem.id] = dur }
+                    }
+                    self.progress.completedFiles += 1
+                } catch {
+                    if self.cancelRequested || Task.isCancelled { break }
+                    self.progress.failedFiles += 1
+                    self.progress.completedFiles += 1
+                }
+            }
+
+            let cancelled = self.cancelRequested || Task.isCancelled
+            let copied = self.progress.completedFiles - self.progress.skippedDuplicates - self.progress.failedFiles
+            let skipped = self.progress.skippedDuplicates
+            let failed = self.progress.failedFiles
+
+            self.progress.isTransferring = false
+            self.progress.speedMBps = 0
+
+            if cancelled {
+                self.bannerNotice = "Copy cancelled safely — partial files cleaned up; originals remain untouched on your phone."
+            } else {
+                var parts: [String] = ["Copied \(max(0, copied)) file(s) to Mac"]
+                if skipped > 0 { parts.append("\(skipped) exact duplicate(s) skipped") }
+                if failed > 0 { parts.append("\(failed) failed") }
+                parts.append("originals untouched on phone")
+                self.bannerNotice = parts.joined(separator: " • ")
+            }
+
+            self.syncSharedCatalogToFinder()
+        }
+    }
+
+    private func transferSingleItem(
+        _ item: MediaItem,
+        into destDir: URL,
+        progressHandler: @escaping (Int64, Int64) -> Void
+    ) async throws -> (finalURL: URL, skippedAsDuplicate: Bool) {
+        switch item.source {
+        case .iPhone:
+            return try await iPhoneManager.downloadItem(
+                item,
+                to: destDir,
+                policy: duplicatePolicy,
+                progressHandler: progressHandler
+            )
+        case .androidADB, .androidMTP:
+            return try await androidManager.downloadItem(
+                item,
+                to: destDir,
+                policy: duplicatePolicy,
+                isCancelled: { self.cancelRequested },
+                progressHandler: progressHandler
+            )
+        }
+    }
+
+    // MARK: - Finder Sidebar Integration
+
+    private func registerFileProviderDomain() {
+        let domain = fileProviderDomain
+        Task { [weak self] in
+            // Sequentially remove legacy domains (`usb`, `v4`) with `.removeAll` FIRST so any
+            // pre-v6 non-evictable cached files are reclaimed and the new `v6` domain gets the
+            // clean "Corded" sidebar slot with zero naming collisions.
+            for legacyID in SharedConstants.legacyFileProviderDomainIdentifiers {
+                let legacyDomain = NSFileProviderDomain(
+                    identifier: NSFileProviderDomainIdentifier(legacyID),
+                    displayName: SharedConstants.fileProviderDomainDisplayName
+                )
+                let _: Error? = await withCheckedContinuation { cont in
+                    NSFileProviderManager.remove(legacyDomain, mode: .removeAll) { _, error in
+                        cont.resume(returning: error)
+                    }
+                }
+            }
+
+            let addError: Error? = await withCheckedContinuation { cont in
+                NSFileProviderManager.add(domain) { error in
+                    cont.resume(returning: error)
+                }
+            }
+
+            guard let self else { return }
+            if let addError {
+                let msg = addError.localizedDescription
+                if msg.lowercased().contains("exists") {
+                    self.finderDomainStatus = "Active in Finder Sidebar"
+                } else {
+                    self.finderDomainStatus = "Ready (Enable in Finder Extensions)"
+                }
+            } else {
+                self.finderDomainStatus = "Active in Finder Sidebar"
+            }
+            self.signalFinderDomainRefresh()
+            await self.refreshFinderCacheMetrics()
+        }
+    }
+
+    private func recordImportedItem(_ item: MediaItem, finalURL: URL) {
+        // Keep lightweight in-memory metadata only — never hard-link or copy files into a hidden
+        // mirror folder, so deleting copied files on Mac always reclaims disk space immediately.
+        let record = SharedMediaRecord(
+            id: "imported-\(UUID().uuidString)",
+            deviceID: item.deviceID,
+            filename: finalURL.lastPathComponent,
+            kind: item.kind,
+            fileSize: item.fileSize,
+            creationDate: Date(),
+            localRelativePath: nil
+        )
+        importedRecords.insert(record, at: 0)
+        if importedRecords.count > 200 {
+            importedRecords = Array(importedRecords.prefix(200))
+        }
+    }
+
+    // MARK: - Finder Cache Inspection & One-Click Eviction
+
+    private var fileProviderDomain: NSFileProviderDomain {
+        NSFileProviderDomain(
+            identifier: NSFileProviderDomainIdentifier(SharedConstants.fileProviderDomainIdentifier),
+            displayName: SharedConstants.fileProviderDomainDisplayName
+        )
+    }
+
+    func refreshFinderCacheMetrics() async {
+        let domain = fileProviderDomain
+        let (materializedItems, stagingBytes) = await Task.detached(priority: .utility) { () -> ([(NSFileProviderItemIdentifier, Int64)], Int64) in
+            let materialized = await Self.collectMaterializedFiles(for: domain)
+            let localBytes = Self.measureBridgeCacheBytes()
+            return (materialized, localBytes)
+        }.value
+
+        let materializedBytes = materializedItems.reduce(Int64(0)) { $0 + $1.1 }
+        let totalBytes = materializedBytes + stagingBytes
+        finderCachedItemCount = materializedItems.count
+        finderCachedBytes = totalBytes
+
+        if materializedItems.isEmpty && stagingBytes == 0 {
+            finderCacheSummary = "0 KB cached"
+        } else {
+            let formatted = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            if materializedItems.count > 0 {
+                let noun = materializedItems.count == 1 ? "file" : "files"
+                finderCacheSummary = "\(formatted) • \(materializedItems.count) cached \(noun)"
+            } else {
+                finderCacheSummary = "\(formatted) staging data"
+            }
+        }
+    }
+
+    func clearFinderCache() {
+        guard !isClearingFinderCache else { return }
+        isClearingFinderCache = true
+        finderCacheActionMessage = nil
+
+        let domain = fileProviderDomain
+        Task { [weak self] in
+            guard let self else { return }
+            let beforeBytes = self.finderCachedBytes
+
+            let result = await Task.detached(priority: .userInitiated) { () -> (evicted: Int, busy: Int, resetDomain: Bool, clearedBridgeBytes: Int64) in
+                let clearedBridgeBytes = Self.purgeBridgeCacheDirectories()
+                guard let manager = NSFileProviderManager(for: domain) else {
+                    return (0, 0, false, clearedBridgeBytes)
+                }
+
+                let materialized = await Self.collectMaterializedFiles(for: domain)
+                var evictedCount = 0
+                var busyCount = 0
+                var nonEvictableCount = 0
+
+                for (itemID, _) in materialized {
+                    let err: Error? = await withCheckedContinuation { cont in
+                        manager.evictItem(identifier: itemID) { error in
+                            cont.resume(returning: error)
+                        }
+                    }
+                    if err == nil {
+                        evictedCount += 1
+                    } else if let nsErr = err as NSError? {
+                        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(EBUSY) {
+                            busyCount += 1
+                        } else if nsErr.domain == NSFileProviderErrorDomain &&
+                                    (nsErr.code == NSFileProviderError.nonEvictable.rawValue ||
+                                     nsErr.code == NSFileProviderError.nonEvictableChildren.rawValue ||
+                                     nsErr.code == NSFileProviderError.unsyncedEdits.rawValue) {
+                            nonEvictableCount += 1
+                        } else {
+                            nonEvictableCount += 1
+                        }
+                    }
+                }
+
+                // Best-effort recursive domain sweep for any remaining materialized items
+                let _: Error? = await withCheckedContinuation { cont in
+                    manager.evictItem(identifier: .rootContainer) { error in
+                        cont.resume(returning: error)
+                    }
+                }
+
+                // If any stuck/legacy item refused normal eviction (`nonEvictable`), cleanly reset
+                // the domain with `.removeAll` and immediately re-add it so disk space is guaranteed reclaimed.
+                var didResetDomain = false
+                if nonEvictableCount > 0 {
+                    let _: Error? = await withCheckedContinuation { cont in
+                        NSFileProviderManager.remove(domain, mode: .removeAll) { _, error in
+                            cont.resume(returning: error)
+                        }
+                    }
+                    let addErr: Error? = await withCheckedContinuation { cont in
+                        NSFileProviderManager.add(domain) { error in
+                            cont.resume(returning: error)
+                        }
+                    }
+                    didResetDomain = (addErr == nil)
+                    if didResetDomain {
+                        evictedCount += nonEvictableCount
+                    }
+                }
+
+                return (evictedCount, busyCount, didResetDomain, clearedBridgeBytes)
+            }.value
+
+            if result.resetDomain {
+                self.signalFinderDomainRefresh()
+            }
+            await self.refreshFinderCacheMetrics()
+            self.isClearingFinderCache = false
+
+            let reclaimed = max(Int64(0), beforeBytes - self.finderCachedBytes) + (beforeBytes == 0 ? result.clearedBridgeBytes : 0)
+            if result.busy > 0 {
+                let evictedNote = result.evicted > 0 ? "Evicted \(result.evicted) file(s); " : ""
+                self.finderCacheActionMessage = "\(evictedNote)\(result.busy) file(s) currently open in another app."
+            } else if result.evicted > 0 || reclaimed > 0 {
+                let freedBytes = max(reclaimed, result.clearedBridgeBytes)
+                if freedBytes > 0 {
+                    let sizeStr = ByteCountFormatter.string(fromByteCount: freedBytes, countStyle: .file)
+                    self.finderCacheActionMessage = "Cleared \(sizeStr) from Finder cache."
+                } else {
+                    self.finderCacheActionMessage = "Cleared \(result.evicted) cached file(s) from Finder."
+                }
+            } else {
+                self.finderCacheActionMessage = "Finder cache is already clean."
+            }
+        }
+    }
+
+    private func purgeBridgeStagingAndLegacyMirror() {
+        Task.detached(priority: .utility) {
+            _ = Self.purgeBridgeCacheDirectories()
+        }
+    }
+
+    private nonisolated static func measureBridgeCacheBytes() -> Int64 {
+        let dirs = [
+            SharedConstants.finderStagingDirectoryURL,
+            SharedConstants.importedMirrorDirectoryURL
+        ].compactMap { $0 }
+
+        var total: Int64 = 0
+        let fm = FileManager.default
+        for dir in dirs {
+            guard let enumerator = fm.enumerator(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for case let fileURL as URL in enumerator {
+                if let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                   vals.isRegularFile == true,
+                   let size = vals.fileSize {
+                    total += Int64(size)
+                }
+            }
+        }
+        return total
+    }
+
+    @discardableResult
+    private nonisolated static func purgeBridgeCacheDirectories() -> Int64 {
+        let freed = measureBridgeCacheBytes()
+        let dirs = [
+            SharedConstants.finderStagingDirectoryURL,
+            SharedConstants.importedMirrorDirectoryURL,
+            SharedConstants.finderRequestsDirectoryURL,
+            SharedConstants.finderResponsesDirectoryURL
+        ].compactMap { $0 }
+
+        let fm = FileManager.default
+        for dir in dirs {
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            for itemURL in items {
+                try? fm.removeItem(at: itemURL)
+            }
+        }
+        return freed
+    }
+
+    private nonisolated static func collectMaterializedFiles(for domain: NSFileProviderDomain) async -> [(NSFileProviderItemIdentifier, Int64)] {
+        guard let manager = NSFileProviderManager(for: domain) else { return [] }
+        let enumerator = manager.enumeratorForMaterializedItems()
+        let rawItems: [(NSFileProviderItemIdentifier, Int64)] = await withCheckedContinuation { continuation in
+            let collector = MaterializedItemsCollector(enumerator: enumerator) { items in
+                continuation.resume(returning: items)
+            }
+            collector.start()
+        }
+
+        // `enumeratorForMaterializedItems()` returns lightweight stubs whose `documentSize` is often nil.
+        // Resolve accurate disk sizes from the shared catalog or `getUserVisibleURL` (pure stat, no download).
+        let catalogSizes = buildCatalogSizeMap()
+        var resolved: [(NSFileProviderItemIdentifier, Int64)] = []
+        resolved.reserveCapacity(rawItems.count)
+
+        for (itemID, reportedSize) in rawItems {
+            var byteSize = reportedSize
+            if byteSize <= 0, let catSize = catalogSizes[itemID.rawValue] {
+                byteSize = catSize
+            }
+            if byteSize <= 0 {
+                byteSize = await allocatedDiskSize(for: itemID, manager: manager)
+            }
+            resolved.append((itemID, byteSize))
+        }
+        return resolved
+    }
+
+    private nonisolated static func buildCatalogSizeMap() -> [String: Int64] {
+        let snapshot = SharedCatalogStore.load()
+        var map: [String: Int64] = [:]
+        map.reserveCapacity(snapshot.mediaItems.count)
+        for rec in snapshot.mediaItems {
+            var folder = rec.folderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if folder.hasPrefix("sdcard/") {
+                folder = String(folder.dropFirst("sdcard/".count))
+            } else if folder == "sdcard" {
+                folder = ""
+            } else if folder.hasPrefix("storage/emulated/0/") {
+                folder = String(folder.dropFirst("storage/emulated/0/".count))
+            }
+            let safeName = SafeFileTransfer.sanitizeFilename(rec.filename)
+            let relPath = folder.isEmpty ? safeName : "\(folder)/\(safeName)"
+            let b64 = Data(relPath.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            map["file:\(b64)"] = rec.fileSize
+        }
+        return map
+    }
+
+    private nonisolated static func allocatedDiskSize(
+        for itemID: NSFileProviderItemIdentifier,
+        manager: NSFileProviderManager
+    ) async -> Int64 {
+        await withCheckedContinuation { cont in
+            manager.getUserVisibleURL(for: itemID) { url, _ in
+                guard let url else {
+                    cont.resume(returning: 0)
+                    return
+                }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let vals = try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .totalFileAllocatedSizeKey, .fileSizeKey])
+                let bytes = vals?.totalFileAllocatedSize ?? vals?.fileAllocatedSize ?? vals?.fileSize ?? 0
+                cont.resume(returning: Int64(bytes))
+            }
+        }
+    }
+
+    private func startFinderRequestBridge() {
+        finderRequestTask?.cancel()
+        finderRequestTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.processPendingFinderPullRequests()
+                if let guardMsg = SharedConstants.consumeFinderGuardNotice() {
+                    self.bannerNotice = guardMsg
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+    }
+
+    private func processPendingFinderPullRequests() async {
+        guard let reqDir = SharedConstants.finderRequestsDirectoryURL,
+              let respDir = SharedConstants.finderResponsesDirectoryURL,
+              let stageDir = SharedConstants.finderStagingDirectoryURL else { return }
+
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: reqDir,
+            includingPropertiesForKeys: nil
+        ), !files.isEmpty else { return }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let encoder = JSONEncoder()
+
+        for fileURL in files where fileURL.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let req = try? decoder.decode(FinderPullRequest.self, from: data) else {
+                try? FileManager.default.removeItem(at: fileURL)
+                continue
+            }
+            // Remove request immediately so we never process it twice
+            try? FileManager.default.removeItem(at: fileURL)
+
+            let respURL = respDir.appendingPathComponent("\(req.requestID).json", isDirectory: false)
+            guard let mediaItem = findCachedMediaItem(id: req.itemID) else {
+                let errResp = FinderPullResponse(
+                    requestID: req.requestID,
+                    stagedFilename: nil,
+                    errorMessage: "Requested file is no longer available on the connected phone."
+                )
+                if let respData = try? encoder.encode(errResp) {
+                    try? respData.write(to: respURL, options: .atomic)
+                }
+                continue
+            }
+
+            do {
+                let result = try await transferSingleItem(mediaItem, into: stageDir) { _, _ in }
+                let okResp = FinderPullResponse(
+                    requestID: req.requestID,
+                    stagedFilename: result.finalURL.lastPathComponent,
+                    errorMessage: nil
+                )
+                if let respData = try? encoder.encode(okResp) {
+                    try? respData.write(to: respURL, options: .atomic)
+                }
+            } catch {
+                let errResp = FinderPullResponse(
+                    requestID: req.requestID,
+                    stagedFilename: nil,
+                    errorMessage: error.localizedDescription
+                )
+                if let respData = try? encoder.encode(errResp) {
+                    try? respData.write(to: respURL, options: .atomic)
+                }
+            }
+        }
+    }
+
+    private func findCachedMediaItem(id: String) -> MediaItem? {
+        for list in mediaCacheByDevice.values {
+            if let found = list.first(where: { $0.id == id }) {
+                return found
+            }
+        }
+        return mediaItems.first(where: { $0.id == id })
+    }
+
+    private func relativeFolderPath(for item: MediaItem) -> String {
+        if let remotePath = item.remotePath {
+            var dir = (remotePath as NSString).deletingLastPathComponent
+            if dir.hasPrefix("/sdcard/") {
+                dir = String(dir.dropFirst("/sdcard/".count))
+            } else if dir.hasPrefix("/storage/emulated/0/") {
+                dir = String(dir.dropFirst("/storage/emulated/0/".count))
+            } else if dir.hasPrefix("/") {
+                dir = String(dir.dropFirst())
+            }
+            if !dir.isEmpty {
+                return dir
+            }
+        }
+        return item.folderName.isEmpty ? "DCIM" : item.folderName
+    }
+
+    private func syncSharedCatalogToFinder() {
+        let summaries = devices.map { device in
+            SharedDeviceSummary(
+                id: device.id,
+                name: device.name,
+                model: device.model,
+                kind: device.kind,
+                transport: device.transport,
+                itemCount: mediaCacheByDevice[device.id]?.count ?? 0
+            )
+        }
+
+        var sharedMedia: [SharedMediaRecord] = []
+        for device in devices {
+            let items = mediaCacheByDevice[device.id] ?? []
+            for item in items {
+                sharedMedia.append(SharedMediaRecord(
+                    id: item.id,
+                    deviceID: item.deviceID,
+                    filename: item.sanitizedFilename,
+                    kind: item.kind,
+                    fileSize: item.fileSize,
+                    creationDate: item.creationDate,
+                    localRelativePath: nil,
+                    folderPath: relativeFolderPath(for: item)
+                ))
+            }
+        }
+
+        let fingerprint = [
+            summaries.map { "\($0.id):\($0.itemCount):\($0.transport.rawValue)" }.joined(separator: ","),
+            "media=\(sharedMedia.count)",
+            "unauth=\(adbState.isUnauthorized)"
+        ].joined(separator: "|")
+
+        guard fingerprint != lastSyncedCatalogFingerprint else { return }
+        lastSyncedCatalogFingerprint = fingerprint
+
+        let snapshot = SharedCatalogSnapshot(
+            updatedAt: Date(),
+            destinationFolderName: destinationURL.lastPathComponent,
+            devices: summaries,
+            mediaItems: sharedMedia,
+            importedItems: importedRecords,
+            hostAppActive: true,
+            adbUnauthorized: adbState.isUnauthorized
+        )
+        SharedCatalogStore.save(snapshot)
+        signalFinderDomainRefresh()
+    }
+
+    private func signalFinderDomainRefresh() {
+        let domain = NSFileProviderDomain(
+            identifier: NSFileProviderDomainIdentifier(SharedConstants.fileProviderDomainIdentifier),
+            displayName: SharedConstants.fileProviderDomainDisplayName
+        )
+        if let manager = NSFileProviderManager(for: domain) {
+            manager.signalEnumerator(for: .rootContainer) { _ in }
+            manager.signalEnumerator(for: .workingSet) { _ in }
+        }
+    }
+}
+
+/// Paginating observer for `NSFileProviderManager.enumeratorForMaterializedItems()`.
+private final class MaterializedItemsCollector: NSObject, NSFileProviderEnumerationObserver {
+    private let enumerator: any NSFileProviderEnumerator
+    private var completion: (([(NSFileProviderItemIdentifier, Int64)]) -> Void)?
+    private var collected: [(NSFileProviderItemIdentifier, Int64)] = []
+    private var retainedSelf: MaterializedItemsCollector?
+
+    init(
+        enumerator: any NSFileProviderEnumerator,
+        completion: @escaping ([(NSFileProviderItemIdentifier, Int64)]) -> Void
+    ) {
+        self.enumerator = enumerator
+        self.completion = completion
+        super.init()
+    }
+
+    func start() {
+        retainedSelf = self
+        enumerator.enumerateItems(for: self, startingAt: NSFileProviderPage(Data()))
+    }
+
+    func didEnumerate(_ updatedItems: [any NSFileProviderItemProtocol]) {
+        for item in updatedItems {
+            let rawID = item.itemIdentifier.rawValue
+            // Only count actual phone files (`file:...`), never folders (`dir:...`) or root stubs
+            guard rawID.hasPrefix("file:") else { continue }
+            let size = item.documentSize??.int64Value ?? 0
+            collected.append((item.itemIdentifier, size))
+        }
+    }
+
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+        if let nextPage, !nextPage.rawValue.isEmpty {
+            enumerator.enumerateItems(for: self, startingAt: nextPage)
+        } else {
+            finish()
+        }
+    }
+
+    func finishEnumeratingWithError(_ error: any Error) {
+        finish()
+    }
+
+    private func finish() {
+        enumerator.invalidate()
+        let cb = completion
+        completion = nil
+        cb?(collected)
+        retainedSelf = nil
+    }
+}

@@ -1,0 +1,582 @@
+import FileProvider
+import Foundation
+
+final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
+    let domain: NSFileProviderDomain
+    private let client = FileProviderADBClient.shared
+    private let downloadGuard = FinderDownloadGuard()
+    private let evictionScheduler: FinderEvictionScheduler
+
+    required init(domain: NSFileProviderDomain) {
+        self.domain = domain
+        self.evictionScheduler = FinderEvictionScheduler(domain: domain)
+        super.init()
+        self.evictionScheduler.cleanupStaleTempFiles()
+    }
+
+    func invalidate() {
+        evictionScheduler.evictAllTrackedImmediately()
+        evictionScheduler.cleanupStaleTempFiles()
+    }
+
+    // MARK: - Item Metadata Lookup
+
+    func item(
+        for identifier: NSFileProviderItemIdentifier,
+        request: NSFileProviderRequest,
+        completionHandler: @escaping (NSFileProviderItem?, (any Error)?) -> Void
+    ) -> Progress {
+        let progress = Progress(totalUnitCount: 1)
+
+        guard let parsed = CordedItemID(providerIdentifier: identifier) else {
+            progress.completedUnitCount = 1
+            completionHandler(nil, NSFileProviderError(.noSuchItem))
+            return progress
+        }
+
+        switch parsed {
+        case .root:
+            progress.completedUnitCount = 1
+            completionHandler(FileProviderItem(root: ()), nil)
+
+        case .statusNote(let isUnauthorized):
+            progress.completedUnitCount = 1
+            completionHandler(FileProviderItem(statusNoteIsUnauthorized: isUnauthorized), nil)
+
+        case .folder(let relativePath):
+            progress.completedUnitCount = 1
+            completionHandler(FileProviderItem(folderRelativePath: relativePath), nil)
+
+        case .file(let relativePath):
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let norm = CordedItemID.normalize(relativePath)
+                let snapshot = SharedCatalogStore.load()
+
+                if let rec = Self.findBridgeRecord(relativePath: norm, in: snapshot) {
+                    progress.completedUnitCount = 1
+                    completionHandler(FileProviderItem(bridgeMediaRecord: rec), nil)
+                    return
+                }
+
+                if !SharedConstants.isHostAppActiveMarkerPresent,
+                   case let .authorized(serial, _) = self.client.detectStatus() {
+                    let remotePath = CordedItemID.remoteADBPath(for: norm)
+                    if let entry = self.client.statEntry(serial: serial, remotePath: remotePath, expectedDirectory: false) {
+                        progress.completedUnitCount = 1
+                        completionHandler(FileProviderItem(remoteEntry: entry), nil)
+                        return
+                    }
+                }
+
+                progress.completedUnitCount = 1
+                completionHandler(nil, NSFileProviderError(.noSuchItem))
+            }
+        }
+
+        return progress
+    }
+
+    // MARK: - On-Demand File Fetching (Quick Look, Open, Drag-Out Copy in Finder)
+
+    func fetchContents(
+        for itemIdentifier: NSFileProviderItemIdentifier,
+        version requestedVersion: NSFileProviderItemVersion?,
+        request: NSFileProviderRequest,
+        completionHandler: @escaping (URL?, NSFileProviderItem?, (any Error)?) -> Void
+    ) -> Progress {
+        let progress = Progress(totalUnitCount: 100)
+
+        guard let parsed = CordedItemID(providerIdentifier: itemIdentifier) else {
+            completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
+            return progress
+        }
+
+        switch parsed {
+        case .statusNote(let isUnauthorized):
+            let filename = FileProviderStatusContent.filename(isUnauthorized: isUnauthorized)
+            let body = FileProviderStatusContent.bodyText(isUnauthorized: isUnauthorized)
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(UUID().uuidString)_\(filename)", isDirectory: false)
+            do {
+                try Data(body.utf8).write(to: tempURL, options: .atomic)
+                progress.completedUnitCount = 100
+                completionHandler(tempURL, FileProviderItem(statusNoteIsUnauthorized: isUnauthorized), nil)
+            } catch {
+                completionHandler(nil, nil, error)
+            }
+            return progress
+
+        case .file(let relativePath):
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let norm = CordedItemID.normalize(relativePath)
+                let snapshot = SharedCatalogStore.load()
+
+                // Path A: Pull on demand through active Corded.app bridge (works for ADB Turbo, MTP & iPhone)
+                if SharedConstants.isHostAppActiveMarkerPresent,
+                   let rec = Self.findBridgeRecord(relativePath: norm, in: snapshot) {
+                    if let blockError = self.checkDownloadGuard(
+                        itemIdentifier: itemIdentifier,
+                        filename: rec.filename,
+                        fileSize: rec.fileSize
+                    ) {
+                        completionHandler(nil, nil, blockError)
+                        return
+                    }
+                    self.fetchViaHostBridge(record: rec, progress: progress) { [weak self] url, item, error in
+                        self?.downloadGuard.endFetch(
+                            itemIdentifier: itemIdentifier,
+                            fileSize: rec.fileSize,
+                            succeeded: error == nil
+                        )
+                        if error == nil {
+                            self?.evictionScheduler.recordMaterialized(
+                                identifier: itemIdentifier,
+                                fileSize: rec.fileSize
+                            )
+                        }
+                        completionHandler(url, item, error)
+                    }
+                    return
+                }
+
+                // Path B: Direct ADB pull when Corded.app is closed
+                if case let .authorized(serial, _) = self.client.detectStatus() {
+                    let remotePath = CordedItemID.remoteADBPath(for: norm)
+                    guard let entry = self.client.statEntry(serial: serial, remotePath: remotePath, expectedDirectory: false) else {
+                        completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
+                        return
+                    }
+                    if let blockError = self.checkDownloadGuard(
+                        itemIdentifier: itemIdentifier,
+                        filename: entry.name,
+                        fileSize: entry.fileSize
+                    ) {
+                        completionHandler(nil, nil, blockError)
+                        return
+                    }
+                    let item = FileProviderItem(remoteEntry: entry)
+                    self.client.pullFile(
+                        serial: serial,
+                        remotePath: remotePath,
+                        expectedSize: entry.fileSize,
+                        progress: progress
+                    ) { [weak self] result in
+                        switch result {
+                        case .success(let localTempURL):
+                            self?.downloadGuard.endFetch(
+                                itemIdentifier: itemIdentifier,
+                                fileSize: entry.fileSize,
+                                succeeded: true
+                            )
+                            self?.evictionScheduler.recordMaterialized(
+                                identifier: itemIdentifier,
+                                fileSize: entry.fileSize
+                            )
+                            completionHandler(localTempURL, item, nil)
+                        case .failure(let error):
+                            self?.downloadGuard.endFetch(
+                                itemIdentifier: itemIdentifier,
+                                fileSize: entry.fileSize,
+                                succeeded: false
+                            )
+                            completionHandler(nil, nil, error)
+                        }
+                    }
+                    return
+                }
+
+                completionHandler(nil, nil, NSFileProviderError(.serverUnreachable))
+            }
+            return progress
+
+        case .root, .folder:
+            completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
+            return progress
+        }
+    }
+
+    private func fetchViaHostBridge(
+        record rec: SharedMediaRecord,
+        progress: Progress,
+        completionHandler: @escaping (URL?, NSFileProviderItem?, (any Error)?) -> Void
+    ) {
+        guard let reqDir = SharedConstants.finderRequestsDirectoryURL,
+              let respDir = SharedConstants.finderResponsesDirectoryURL,
+              let stageDir = SharedConstants.finderStagingDirectoryURL else {
+            completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
+            return
+        }
+
+        let reqID = UUID().uuidString
+        let pullReq = FinderPullRequest(requestID: reqID, itemID: rec.id, createdAt: Date())
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let reqURL = reqDir.appendingPathComponent("\(reqID).json", isDirectory: false)
+        let respURL = respDir.appendingPathComponent("\(reqID).json", isDirectory: false)
+
+        do {
+            let data = try encoder.encode(pullReq)
+            try data.write(to: reqURL, options: .atomic)
+        } catch {
+            completionHandler(nil, nil, error)
+            return
+        }
+
+        let deadline = Date().addingTimeInterval(120.0)
+        let decoder = JSONDecoder()
+        while Date() < deadline {
+            if progress.isCancelled {
+                try? FileManager.default.removeItem(at: reqURL)
+                try? FileManager.default.removeItem(at: respURL)
+                completionHandler(nil, nil, CocoaError(.userCancelled))
+                return
+            }
+            if FileManager.default.fileExists(atPath: respURL.path),
+               let respData = try? Data(contentsOf: respURL),
+               let resp = try? decoder.decode(FinderPullResponse.self, from: respData) {
+                try? FileManager.default.removeItem(at: respURL)
+                if let stagedName = resp.stagedFilename {
+                    let stagedURL = stageDir.appendingPathComponent(SafeFileTransfer.sanitizeFilename(stagedName))
+                    let tempURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("\(UUID().uuidString)_\(SafeFileTransfer.sanitizeFilename(rec.filename))")
+                    do {
+                        try FileManager.default.moveItem(at: stagedURL, to: tempURL)
+                        progress.completedUnitCount = 100
+                        completionHandler(tempURL, FileProviderItem(bridgeMediaRecord: rec), nil)
+                        return
+                    } catch {
+                        completionHandler(nil, nil, error)
+                        return
+                    }
+                } else {
+                    completionHandler(nil, nil, CocoaError(.fileReadUnknown))
+                    return
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.12)
+        }
+
+        try? FileManager.default.removeItem(at: reqURL)
+        completionHandler(nil, nil, NSFileProviderError(.serverUnreachable))
+    }
+
+    private static func findBridgeRecord(relativePath norm: String, in snapshot: SharedCatalogSnapshot) -> SharedMediaRecord? {
+        snapshot.mediaItems.first { rec in
+            let folder = CordedItemID.normalize(rec.folderPath)
+            let safeName = SafeFileTransfer.sanitizeFilename(rec.filename)
+            let recPath = folder.isEmpty ? safeName : "\(folder)/\(safeName)"
+            return recPath == norm
+        }
+    }
+
+    // MARK: - Read-Only Safety Enforcement
+
+    func createItem(
+        basedOn itemTemplate: NSFileProviderItem,
+        fields: NSFileProviderItemFields,
+        contents url: URL?,
+        options: NSFileProviderCreateItemOptions = [],
+        request: NSFileProviderRequest,
+        completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, (any Error)?) -> Void
+    ) -> Progress {
+        let progress = Progress(totalUnitCount: 1)
+        completionHandler(nil, [], false, NSFileProviderError(.notAuthenticated))
+        progress.completedUnitCount = 1
+        return progress
+    }
+
+    func modifyItem(
+        _ item: NSFileProviderItem,
+        baseVersion version: NSFileProviderItemVersion,
+        changedFields: NSFileProviderItemFields,
+        contents newContents: URL?,
+        options: NSFileProviderModifyItemOptions = [],
+        request: NSFileProviderRequest,
+        completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, (any Error)?) -> Void
+    ) -> Progress {
+        let progress = Progress(totalUnitCount: 1)
+        completionHandler(nil, [], false, NSFileProviderError(.notAuthenticated))
+        progress.completedUnitCount = 1
+        return progress
+    }
+
+    func deleteItem(
+        identifier: NSFileProviderItemIdentifier,
+        baseVersion version: NSFileProviderItemVersion,
+        options: NSFileProviderDeleteItemOptions = [],
+        request: NSFileProviderRequest,
+        completionHandler: @escaping ((any Error)?) -> Void
+    ) -> Progress {
+        let progress = Progress(totalUnitCount: 1)
+        completionHandler(NSFileProviderError(.notAuthenticated))
+        progress.completedUnitCount = 1
+        return progress
+    }
+
+    private func checkDownloadGuard(
+        itemIdentifier: NSFileProviderItemIdentifier,
+        filename: String,
+        fileSize: Int64
+    ) -> NSError? {
+        switch downloadGuard.beginFetch(itemIdentifier: itemIdentifier, filename: filename, fileSize: fileSize) {
+        case .allowed:
+            return nil
+        case .blockedOversized(let message):
+            SharedConstants.postFinderGuardNotice(message)
+            return NSError(
+                domain: NSFileProviderErrorDomain,
+                code: NSFileProviderError.cannotSynchronize.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        case .blockedBulkDownload(let message):
+            SharedConstants.postFinderGuardNotice(message)
+            evictionScheduler.evictAllTrackedImmediately()
+            return NSError(
+                domain: NSFileProviderErrorDomain,
+                code: NSFileProviderError.cannotSynchronize.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        }
+    }
+
+    func enumerator(
+        for containerItemIdentifier: NSFileProviderItemIdentifier,
+        request: NSFileProviderRequest
+    ) throws -> NSFileProviderEnumerator {
+        FileProviderEnumerator(enumeratedItemIdentifier: containerItemIdentifier)
+    }
+}
+
+// MARK: - Bulk Folder Download & Oversized File Circuit Breaker
+
+private final class FinderDownloadGuard {
+    enum Decision {
+        case allowed
+        case blockedOversized(String)
+        case blockedBulkDownload(String)
+    }
+
+    private struct FetchRecord {
+        let timestamp: Date
+        let bytes: Int64
+    }
+
+    private let lock = NSLock()
+    private var activeCount: Int = 0
+    private var activeBytes: Int64 = 0
+    private var recentFetches: [FetchRecord] = []
+    private var bulkCooldownUntil: Date = .distantPast
+
+    func beginFetch(
+        itemIdentifier: NSFileProviderItemIdentifier,
+        filename: String,
+        fileSize: Int64
+    ) -> Decision {
+        let safeBytes = max(fileSize, 0)
+        if safeBytes > SharedConstants.FinderCachePolicy.maxSingleFileBytes {
+            let sizeStr = ByteCountFormatter.string(fromByteCount: safeBytes, countStyle: .file)
+            return .blockedOversized(
+                "Skipped caching \"\(filename)\" (\(sizeStr)) in Finder to protect Mac storage (limit \(SharedConstants.FinderCachePolicy.maxSingleFileDisplay)). Open the Corded app to copy large videos directly."
+            )
+        }
+
+        let now = Date()
+        return lock.withLock {
+            if now < bulkCooldownUntil {
+                return .blockedBulkDownload(
+                    "Blocked bulk Finder download to prevent Mac storage bloat. Open the Corded app to copy whole folders or months directly without caching."
+                )
+            }
+
+            let cutoff = now.addingTimeInterval(-SharedConstants.FinderCachePolicy.burstWindowSeconds)
+            recentFetches.removeAll { $0.timestamp < cutoff }
+
+            let recentCount = recentFetches.count
+            let recentByteTotal = recentFetches.reduce(Int64(0)) { $0 + $1.bytes }
+
+            let tooManySimultaneous = activeCount >= 8
+            let tooManyFilesInBurst = (recentCount + activeCount) >= SharedConstants.FinderCachePolicy.maxFilesPerBurstWindow
+            let tooManyBytesInBurst = (recentByteTotal + activeBytes + safeBytes) > SharedConstants.FinderCachePolicy.maxBytesPerBurstWindow
+
+            if tooManySimultaneous || tooManyFilesInBurst || tooManyBytesInBurst {
+                bulkCooldownUntil = now.addingTimeInterval(SharedConstants.FinderCachePolicy.bulkCooldownSeconds)
+                return .blockedBulkDownload(
+                    "Blocked bulk Finder download to protect your Mac's disk space. Open the Corded app to copy whole folders (like Camera) directly without filling Finder's hidden cache."
+                )
+            }
+
+            activeCount += 1
+            activeBytes += safeBytes
+            return .allowed
+        }
+    }
+
+    func endFetch(itemIdentifier: NSFileProviderItemIdentifier, fileSize: Int64, succeeded: Bool) {
+        let safeBytes = max(fileSize, 0)
+        let now = Date()
+        lock.withLock {
+            activeCount = max(0, activeCount - 1)
+            activeBytes = max(0, activeBytes - safeBytes)
+            if succeeded {
+                recentFetches.append(FetchRecord(timestamp: now, bytes: safeBytes))
+            }
+        }
+    }
+}
+
+// MARK: - Automatic Materialized Cache Eviction (`NSFileProviderManager.evictItem`)
+
+private final class FinderEvictionScheduler {
+    private struct TrackedItem {
+        let identifier: NSFileProviderItemIdentifier
+        let fetchedAt: Date
+        let fileSize: Int64
+        var retryCount: Int
+        var workItem: DispatchWorkItem?
+    }
+
+    private let domain: NSFileProviderDomain
+    private let queue = DispatchQueue(label: "com.corded.fileprovider.eviction", qos: .utility)
+    private let lock = NSLock()
+    private var tracked: [NSFileProviderItemIdentifier: TrackedItem] = [:]
+
+    init(domain: NSFileProviderDomain) {
+        self.domain = domain
+    }
+
+    func recordMaterialized(identifier: NSFileProviderItemIdentifier, fileSize: Int64) {
+        let now = Date()
+        let overflowIDs: [NSFileProviderItemIdentifier] = lock.withLock {
+            tracked[identifier]?.workItem?.cancel()
+            tracked[identifier] = TrackedItem(
+                identifier: identifier,
+                fetchedAt: now,
+                fileSize: max(fileSize, 0),
+                retryCount: 0,
+                workItem: nil
+            )
+
+            // If soft cache budget is exceeded, immediately evict oldest items (excluding this newly fetched one)
+            let totalBytes = tracked.values.reduce(Int64(0)) { $0 + $1.fileSize }
+            guard tracked.count > SharedConstants.FinderCachePolicy.maxSoftCachedItems
+                    || totalBytes > SharedConstants.FinderCachePolicy.maxSoftCachedBytes else {
+                return []
+            }
+
+            let candidates = tracked.values
+                .filter { $0.identifier != identifier }
+                .sorted { $0.fetchedAt < $1.fetchedAt }
+
+            var runningCount = tracked.count
+            var runningBytes = totalBytes
+            var toEvict: [NSFileProviderItemIdentifier] = []
+
+            for candidate in candidates {
+                if runningCount <= SharedConstants.FinderCachePolicy.maxSoftCachedItems
+                    && runningBytes <= SharedConstants.FinderCachePolicy.maxSoftCachedBytes {
+                    break
+                }
+                toEvict.append(candidate.identifier)
+                runningCount -= 1
+                runningBytes -= candidate.fileSize
+            }
+            return toEvict
+        }
+
+        scheduleEviction(for: identifier, delay: SharedConstants.FinderCachePolicy.autoEvictDelaySeconds)
+        for oldID in overflowIDs {
+            attemptEviction(for: oldID)
+        }
+        cleanupStaleTempFiles()
+    }
+
+    func evictAllTrackedImmediately() {
+        let ids: [NSFileProviderItemIdentifier] = lock.withLock {
+            for (_, item) in tracked {
+                item.workItem?.cancel()
+            }
+            return Array(tracked.keys)
+        }
+        for id in ids {
+            attemptEviction(for: id)
+        }
+    }
+
+    private func scheduleEviction(for identifier: NSFileProviderItemIdentifier, delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            self?.attemptEviction(for: identifier)
+        }
+        lock.withLock {
+            tracked[identifier]?.workItem?.cancel()
+            tracked[identifier]?.workItem = work
+        }
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func attemptEviction(for identifier: NSFileProviderItemIdentifier) {
+        guard let manager = NSFileProviderManager(for: domain) else { return }
+        manager.evictItem(identifier: identifier) { [weak self] error in
+            guard let self else { return }
+            if error == nil {
+                self.lock.withLock {
+                    self.tracked[identifier]?.workItem?.cancel()
+                    self.tracked.removeValue(forKey: identifier)
+                }
+                return
+            }
+
+            let nsErr = error as NSError?
+            // Item already removed or not materialized -> stop tracking
+            if nsErr?.domain == NSFileProviderErrorDomain,
+               nsErr?.code == NSFileProviderError.noSuchItem.rawValue {
+                self.lock.withLock {
+                    self.tracked.removeValue(forKey: identifier)
+                }
+                return
+            }
+
+            // Likely still open in Quick Look or being copied (`EBUSY` / `nonEvictable`) -> retry with backoff
+            let nextDelay: TimeInterval? = self.lock.withLock {
+                guard var entry = self.tracked[identifier] else { return nil }
+                entry.retryCount += 1
+                self.tracked[identifier] = entry
+                switch entry.retryCount {
+                case 1: return 45.0
+                case 2: return 90.0
+                case 3: return 180.0
+                case 4...6: return 300.0
+                default:
+                    self.tracked.removeValue(forKey: identifier)
+                    return nil
+                }
+            }
+            if let nextDelay {
+                self.scheduleEviction(for: identifier, delay: nextDelay)
+            }
+        }
+    }
+
+    func cleanupStaleTempFiles() {
+        queue.async {
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory
+            guard let entries = try? fm.contentsOfDirectory(
+                at: tmpDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+
+            let cutoff = Date().addingTimeInterval(-180.0)
+            for url in entries {
+                // Never delete the active ADB UNIX domain socket
+                if url.pathExtension == "sock" { continue }
+                let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantFuture
+                if modDate < cutoff {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+    }
+}

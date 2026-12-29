@@ -1,0 +1,88 @@
+import SwiftUI
+
+struct MenuBarView: View {
+    @ObservedObject var coordinator: TransferCoordinator
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(PDTheme.selectionRing)
+                Text("Corded")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text("v\(SharedConstants.appVersionString)")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                StatusGlowPill(label: "Offline", tint: PDTheme.adbTurbo, glowing: true)
+            }
+
+            Divider()
+
+            if coordinator.devices.isEmpty {
+                Label("No USB phone connected", systemImage: "cable.connector.horizontal")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(coordinator.devices) { device in
+                    HStack(spacing: 8) {
+                        Image(systemName: device.systemIconName)
+                            .foregroundStyle(device.kind == .iPhone ? PDTheme.iPhoneUSB : PDTheme.adbTurbo)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(device.name)
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(device.subtitle)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+
+            if coordinator.progress.isTransferring {
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(coordinator.progress.currentFileName)
+                            .font(.system(size: 11.5))
+                            .lineLimit(1)
+                        Spacer()
+                        Text(String(format: "%.1f MB/s", coordinator.progress.speedMBps))
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(PDTheme.adbTurbo)
+                    }
+                    ProgressView(value: coordinator.progress.overallFraction)
+                        .progressViewStyle(.linear)
+                }
+            }
+
+            Divider()
+
+            Button("Open Corded") {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+
+            Button("Copy All to Mac") {
+                coordinator.copyAllToMac()
+            }
+            .disabled(coordinator.filteredMediaItems.isEmpty || coordinator.progress.isTransferring)
+
+            Button("Reveal \(coordinator.abbreviatedDestinationPath)") {
+                coordinator.revealDestinationInFinder()
+            }
+
+            Divider()
+
+            Button("Quit Corded") {
+                coordinator.shutdown()
+                NSApplication.shared.terminate(nil)
+            }
+            .keyboardShortcut("q")
+        }
+        .padding(13)
+        .frame(width: 275)
+    }
+}

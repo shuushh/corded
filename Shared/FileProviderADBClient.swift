@@ -1,0 +1,502 @@
+import Foundation
+
+struct ADBRemoteEntry: Codable, Hashable {
+    let serial: String
+    let remotePath: String
+    let name: String
+    let isDirectory: Bool
+    let fileSize: Int64
+    let modificationDate: Date
+}
+
+enum ADBStatusSummary: Equatable {
+    case authorized(serial: String, model: String)
+    case unauthorized(serial: String)
+    case disconnected
+}
+
+/// Lightweight, strictly offline, zero-shell-injection ADB client shared by the Finder File Provider extension.
+/// Executes the bundled `adb` binary over a private App Group UNIX domain socket (`localfilesystem:...`).
+final class FileProviderADBClient {
+    static let shared = FileProviderADBClient()
+
+    private let metadataLock = NSLock()
+    private var metadataCache: [String: ADBRemoteEntry] = [:]
+    private let idleLock = NSLock()
+    private var idleShutdownWork: DispatchWorkItem?
+    private let detectLock = NSLock()
+
+    private var adbExecutableURL: URL? {
+        // 1. Extension's own bundled Resources/adb (preferred inside App Sandbox)
+        if let own = Bundle.main.url(forResource: "adb", withExtension: nil),
+           FileManager.default.isExecutableFile(atPath: own.path) {
+            return own
+        }
+        // 2. Host app's Contents/Resources/adb (Contents/PlugIns/*.appex -> Contents/Resources/adb)
+        let hostResourcesADB = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/adb", isDirectory: false)
+        if FileManager.default.isExecutableFile(atPath: hostResourcesADB.path) {
+            return hostResourcesADB
+        }
+        return nil
+    }
+
+    private var adbSocketArgument: String {
+        "localfilesystem:\(SharedConstants.localADBSocketPath(suffix: "fp-adb"))"
+    }
+
+    private func offlineEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["ADB_MDNS"] = "0"
+        env["ADB_MDNS_OPENSCREEN"] = "0"
+        env["ADB_MDNS_AUTO_CONNECT"] = ""
+        if let adbHome = SharedConstants.sharedADBHomeURL {
+            env["ANDROID_USER_HOME"] = adbHome.path
+        }
+        return env
+    }
+
+    // MARK: - Device Detection & USB Ownership Yielding
+
+    /// Stops the File Provider's own local `adb` daemon immediately so `Corded.app` gets exclusive
+    /// uncontested USB ADB access whenever the main app launches.
+    func yieldUSBToHostApp() {
+        idleLock.withLock {
+            idleShutdownWork?.cancel()
+            idleShutdownWork = nil
+        }
+        let sockPath = SharedConstants.localADBSocketPath(suffix: "fp-adb")
+        guard FileManager.default.fileExists(atPath: sockPath) else { return }
+        _ = try? runADB(arguments: ["kill-server"], timeout: 2.0, scheduleIdleShutdown: false)
+        try? FileManager.default.removeItem(atPath: sockPath)
+    }
+
+    private func bumpIdleShutdownTimer() {
+        idleLock.withLock {
+            idleShutdownWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.yieldUSBToHostApp()
+            }
+            idleShutdownWork = work
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45.0, execute: work)
+        }
+    }
+
+    func detectStatus() -> ADBStatusSummary {
+        if SharedConstants.isHostAppActiveMarkerPresent {
+            yieldUSBToHostApp()
+            return .disconnected
+        }
+
+        // Serialize cold-start daemon probes so concurrent Finder requests wait cleanly for USB handshake
+        return detectLock.withLock {
+            if SharedConstants.isHostAppActiveMarkerPresent {
+                yieldUSBToHostApp()
+                return .disconnected
+            }
+
+            let sockPath = SharedConstants.localADBSocketPath(suffix: "fp-adb")
+            let daemonWasCold = !FileManager.default.fileExists(atPath: sockPath)
+
+            guard var result = try? runADBWithStderr(arguments: ["devices", "-l"], timeout: 5.0) else {
+                return .disconnected
+            }
+
+            var parsed = parseDevicesStatus(result.stdout)
+            let daemonJustStarted = daemonWasCold ||
+                result.stderr.contains("daemon started") ||
+                result.stderr.contains("daemon not running")
+
+            // After cold daemon startup, `adb` needs ~400–800ms to finish USB enumeration & RSA handshake.
+            if parsed == .disconnected && daemonJustStarted {
+                for _ in 0..<4 {
+                    if SharedConstants.isHostAppActiveMarkerPresent {
+                        yieldUSBToHostApp()
+                        return .disconnected
+                    }
+                    Thread.sleep(forTimeInterval: 0.55)
+                    guard let retry = try? runADBWithStderr(arguments: ["devices", "-l"], timeout: 4.0) else {
+                        break
+                    }
+                    result = retry
+                    parsed = parseDevicesStatus(result.stdout)
+                    if parsed != .disconnected {
+                        break
+                    }
+                }
+            }
+
+            return parsed
+        }
+    }
+
+    private func parseDevicesStatus(_ output: String) -> ADBStatusSummary {
+        var unauthorizedSerial: String?
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("List of devices") || line.hasPrefix("*") { continue }
+            let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard tokens.count >= 2 else { continue }
+            let serial = tokens[0]
+            let state = tokens[1]
+
+            if state == "device" {
+                var model = "Android Phone"
+                for token in tokens.dropFirst(2) where token.hasPrefix("model:") {
+                    model = String(token.dropFirst("model:".count)).replacingOccurrences(of: "_", with: " ")
+                }
+                return .authorized(serial: serial, model: model)
+            } else if state == "unauthorized" {
+                unauthorizedSerial = serial
+            }
+        }
+
+        if let unauth = unauthorizedSerial {
+            return .unauthorized(serial: unauth)
+        }
+        return .disconnected
+    }
+
+    // MARK: - Directory Listing (On-Demand)
+
+    /// Lists top-level user folders on `/sdcard` (prioritizing `DCIM`, `Pictures`, `Movies`, `Download`).
+    func listRootFolders(serial: String) -> [ADBRemoteEntry] {
+        let allEntries = listDirectory(serial: serial, remoteDirectory: "/sdcard")
+        let directories = allEntries.filter { $0.isDirectory && !$0.name.hasPrefix(".") }
+
+        let priorityNames = ["DCIM", "Pictures", "Movies", "Download", "Downloads", "Documents", "Music", "Recordings"]
+        let filtered = directories.filter { dir in
+            // Hide Android internal data folder from root Finder clutter
+            dir.name.caseInsensitiveCompare("Android") != .orderedSame &&
+            dir.name.caseInsensitiveCompare("Alarms") != .orderedSame &&
+            dir.name.caseInsensitiveCompare("Notifications") != .orderedSame &&
+            dir.name.caseInsensitiveCompare("Ringtones") != .orderedSame &&
+            dir.name.caseInsensitiveCompare("Podcasts") != .orderedSame &&
+            dir.name.caseInsensitiveCompare("Audiobooks") != .orderedSame
+        }
+
+        let source = filtered.isEmpty ? directories : filtered
+        return source.sorted { a, b in
+            let ia = priorityNames.firstIndex(where: { $0.caseInsensitiveCompare(a.name) == .orderedSame }) ?? 99
+            let ib = priorityNames.firstIndex(where: { $0.caseInsensitiveCompare(b.name) == .orderedSame }) ?? 99
+            if ia != ib { return ia < ib }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    /// Lists immediate children (subfolders and files) of a remote directory on the phone.
+    func listDirectory(serial: String, remoteDirectory: String) -> [ADBRemoteEntry] {
+        guard isValidSerial(serial), isValidRemotePath(remoteDirectory) else { return [] }
+        // `ls -lnL` follows `/sdcard` symlink cleanly and outputs numeric size, date, and intact filenames
+        let target = remoteDirectory.hasSuffix("/") ? remoteDirectory : remoteDirectory + "/"
+        guard let output = try? runADB(arguments: ["-s", serial, "shell", "ls", "-lnL", target], timeout: 10.0) else {
+            return []
+        }
+
+        let entries = parseLSOutput(output, parentDirectory: remoteDirectory, serial: serial)
+        cacheEntries(entries)
+        return entries
+    }
+
+    /// Queries metadata for a single remote path if not currently cached (e.g. after extension restart).
+    func statEntry(serial: String, remotePath: String, expectedDirectory: Bool) -> ADBRemoteEntry? {
+        if let cached = cachedEntry(serial: serial, remotePath: remotePath) {
+            return cached
+        }
+        guard isValidSerial(serial), isValidRemotePath(remotePath) else { return nil }
+
+        let parent = (remotePath as NSString).deletingLastPathComponent
+        let targetName = (remotePath as NSString).lastPathComponent
+        if parent.hasPrefix("/sdcard") || parent.hasPrefix("/storage") {
+            let siblings = listDirectory(serial: serial, remoteDirectory: parent)
+            if let match = siblings.first(where: { $0.name == targetName }) {
+                return match
+            }
+        }
+
+        // Fallback single entry descriptor when parent listing was skipped
+        let fallback = ADBRemoteEntry(
+            serial: serial,
+            remotePath: remotePath,
+            name: SafeFileTransfer.sanitizeFilename(targetName),
+            isDirectory: expectedDirectory,
+            fileSize: 0,
+            modificationDate: Date()
+        )
+        cacheEntries([fallback])
+        return fallback
+    }
+
+    // MARK: - On-Demand Safe File Pull (Atomic .part + Progress + Cancellation)
+
+    func pullFile(
+        serial: String,
+        remotePath: String,
+        expectedSize: Int64,
+        progress: Progress,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) {
+        guard isValidSerial(serial), isValidRemotePath(remotePath) else {
+            completion(.failure(SafeTransferError.pathTraversalDetected))
+            return
+        }
+        guard let adbURL = adbExecutableURL else {
+            completion(.failure(NSError(
+                domain: "com.corded.fileprovider",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Bundled ADB binary not found inside Corded."]
+            )))
+            return
+        }
+
+        let rawName = (remotePath as NSString).lastPathComponent
+        let safeName = SafeFileTransfer.sanitizeFilename(rawName)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("corded_fp_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let partURL = tempDir.appendingPathComponent(".\(safeName).part", isDirectory: false)
+        let finalURL = tempDir.appendingPathComponent(safeName, isDirectory: false)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            } catch {
+                completion(.failure(error))
+                return
+            }
+
+            let process = Process()
+            process.executableURL = adbURL
+            // Explicit argument array — ZERO shell invocation!
+            process.arguments = ["-L", self.adbSocketArgument, "-s", serial, "pull", remotePath, partURL.path]
+            process.environment = self.offlineEnvironment()
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            progress.totalUnitCount = max(expectedSize, 1)
+            progress.completedUnitCount = 0
+            progress.cancellationHandler = {
+                if process.isRunning {
+                    process.terminate()
+                }
+            }
+
+            // Stream byte progress from growing `.part` file into Finder's native Progress bar
+            let monitorTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            monitorTimer.schedule(deadline: .now() + 0.15, repeating: 0.15)
+            monitorTimer.setEventHandler {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
+                   let written = attrs[.size] as? NSNumber {
+                    let bytes = min(written.int64Value, max(expectedSize, 1))
+                    progress.completedUnitCount = bytes
+                }
+            }
+            monitorTimer.resume()
+
+            do {
+                try process.run()
+                _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                monitorTimer.cancel()
+
+                if progress.isCancelled || process.terminationReason == .uncaughtSignal {
+                    try? FileManager.default.removeItem(at: tempDir)
+                    completion(.failure(CocoaError(.userCancelled)))
+                    return
+                }
+
+                guard process.terminationStatus == 0, FileManager.default.fileExists(atPath: partURL.path) else {
+                    try? FileManager.default.removeItem(at: tempDir)
+                    let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "ADB pull failed"
+                    completion(.failure(NSError(
+                        domain: "com.corded.fileprovider",
+                        code: Int(process.terminationStatus),
+                        userInfo: [NSLocalizedDescriptionKey: msg]
+                    )))
+                    return
+                }
+
+                // Atomic rename from `.part` to final temporary file handed to FileProvider
+                try FileManager.default.moveItem(at: partURL, to: finalURL)
+                progress.completedUnitCount = progress.totalUnitCount
+                completion(.success(finalURL))
+            } catch {
+                monitorTimer.cancel()
+                try? FileManager.default.removeItem(at: tempDir)
+                completion(.failure(error))
+            }
+        }
+    }
+
+    // MARK: - Subprocess & Validation Helpers
+
+    private func runADB(arguments: [String], timeout: TimeInterval, scheduleIdleShutdown: Bool = true) throws -> String {
+        try runADBWithStderr(arguments: arguments, timeout: timeout, scheduleIdleShutdown: scheduleIdleShutdown).stdout
+    }
+
+    private func runADBWithStderr(
+        arguments: [String],
+        timeout: TimeInterval,
+        scheduleIdleShutdown: Bool = true
+    ) throws -> (stdout: String, stderr: String) {
+        guard let adbURL = adbExecutableURL else {
+            throw NSError(domain: "com.corded.fileprovider", code: -1, userInfo: nil)
+        }
+
+        let process = Process()
+        process.executableURL = adbURL
+        process.arguments = ["-L", adbSocketArgument] + arguments
+        process.environment = offlineEnvironment()
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        try process.run()
+
+        let timeoutWork = DispatchWorkItem {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+
+        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        timeoutWork.cancel()
+
+        if scheduleIdleShutdown {
+            bumpIdleShutdownTimer()
+        }
+
+        guard process.terminationStatus == 0 else {
+            throw NSError(domain: "com.corded.fileprovider", code: Int(process.terminationStatus), userInfo: nil)
+        }
+        return (
+            String(data: outData, encoding: .utf8) ?? "",
+            String(data: errData, encoding: .utf8) ?? ""
+        )
+    }
+
+    func isValidSerial(_ serial: String) -> Bool {
+        guard !serial.isEmpty, serial.count <= 128 else { return false }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
+        return serial.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    func isValidRemotePath(_ path: String) -> Bool {
+        guard path == "/sdcard" || path.hasPrefix("/sdcard/") || path.hasPrefix("/storage/") else {
+            return false
+        }
+        let comps = path.split(separator: "/")
+        guard !comps.contains(".."), !comps.contains(".") else { return false }
+        return !path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+    }
+
+    // MARK: - Metadata Cache & `ls -lnL` Parser
+
+    private func cacheKey(serial: String, remotePath: String) -> String {
+        "\(serial)|\(remotePath)"
+    }
+
+    private func cacheEntries(_ entries: [ADBRemoteEntry]) {
+        metadataLock.withLock {
+            for entry in entries {
+                metadataCache[cacheKey(serial: entry.serial, remotePath: entry.remotePath)] = entry
+            }
+        }
+    }
+
+    private func cachedEntry(serial: String, remotePath: String) -> ADBRemoteEntry? {
+        metadataLock.withLock {
+            metadataCache[cacheKey(serial: serial, remotePath: remotePath)]
+        }
+    }
+
+    private func parseLSOutput(_ output: String, parentDirectory: String, serial: String) -> [ADBRemoteEntry] {
+        var result: [ADBRemoteEntry] = []
+        let baseDir = parentDirectory.hasSuffix("/") ? String(parentDirectory.dropLast()) : parentDirectory
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .newlines)
+            if line.isEmpty || line.hasPrefix("total ") { continue }
+
+            let isDir = line.hasPrefix("d")
+            let isFile = line.hasPrefix("-")
+            guard isDir || isFile else { continue }
+
+            let fields = splitLSFields(line, maxFields: 8)
+            guard fields.count == 8 else { continue }
+
+            let size = isDir ? 0 : (Int64(fields[4]) ?? 0)
+            let dateStr = "\(fields[5]) \(fields[6])"
+            let rawName = fields[7]
+
+            // Skip hidden dotfiles/folders (`.thumbnails`, `.trashed-*`, `.nomedia`)
+            guard !rawName.isEmpty, !rawName.hasPrefix(".") else { continue }
+
+            let fullPath = "\(baseDir)/\(rawName)"
+            guard isValidRemotePath(fullPath) else { continue }
+
+            let parsedDate = df.date(from: dateStr) ?? Date()
+            result.append(ADBRemoteEntry(
+                serial: serial,
+                remotePath: fullPath,
+                name: rawName,
+                isDirectory: isDir,
+                fileSize: size,
+                modificationDate: parsedDate
+            ))
+        }
+
+        // Folders first, then files by newest date
+        return result.sorted { a, b in
+            if a.isDirectory != b.isDirectory { return a.isDirectory && !b.isDirectory }
+            if a.isDirectory {
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+            if a.modificationDate != b.modificationDate {
+                return a.modificationDate > b.modificationDate
+            }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    private func splitLSFields(_ line: String, maxFields: Int) -> [String] {
+        var result: [String] = []
+        var idx = line.startIndex
+        let end = line.endIndex
+
+        while idx < end && result.count < maxFields - 1 {
+            while idx < end && (line[idx] == " " || line[idx] == "\t") {
+                idx = line.index(after: idx)
+            }
+            guard idx < end else { break }
+            let start = idx
+            while idx < end && line[idx] != " " && line[idx] != "\t" {
+                idx = line.index(after: idx)
+            }
+            result.append(String(line[start..<idx]))
+        }
+
+        while idx < end && (line[idx] == " " || line[idx] == "\t") {
+            idx = line.index(after: idx)
+        }
+        if idx < end {
+            result.append(String(line[idx..<end]))
+        }
+        return result
+    }
+}

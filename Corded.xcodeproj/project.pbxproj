@@ -1,0 +1,736 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0733902132DD75453D5277E5 /* CordedFileProvider.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B844DEC11A6A07AC7DFCFF93 /* CordedFileProvider.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		15FA8353C9FD8337B204F55C /* libusb-1.0.0.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = 7973EC0C86409036B2E91169 /* libusb-1.0.0.dylib */; };
+		1659E0087B5A213135F868C2 /* CordedApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAD5F8EE2A0E4E5601F8A1CC /* CordedApp.swift */; };
+		1B632C2F8D87C9061B6082FD /* FileProviderEnumerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93EF75652357B63131845C1 /* FileProviderEnumerator.swift */; };
+		274B3CDD6FED4B41C1D58532 /* HeroDeviceStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BE86C9A06693F5D31D72362 /* HeroDeviceStripView.swift */; };
+		2AD9AFFF6250D191F31B8272 /* FileProvider.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5EDF96DB5FEFAAE106976298 /* FileProvider.framework */; };
+		2BB9B276E1C923A91BDBEE03 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = EBEF1281DD214661C453F571 /* AppIcon.icns */; };
+		2EAA8E14E64664F47B42B80C /* ADBSetupCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5C74F0199759AA684723B38 /* ADBSetupCardView.swift */; };
+		30ACFFC86FB400740E7E8B08 /* MenuBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60089CCA89FC256460D2D683 /* MenuBarView.swift */; };
+		392644459319AC1F79BF87E3 /* FileProviderADBClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08B3FDC2632A51A193A587A7 /* FileProviderADBClient.swift */; };
+		456CB1F2B00D0307C910541C /* LocalMediaThumbnailer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 073BFDA09CBEAB2D683A16C8 /* LocalMediaThumbnailer.swift */; };
+		481FAD2D27B5809ED624FBF6 /* SafeFileTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2D42115ABBB94B228B86322 /* SafeFileTransfer.swift */; };
+		4864650F7FBA1C59ED79B624 /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = E897F10F5B9D3BA010B3062E /* DesignSystem.swift */; };
+		4DE4F14208383796B0465AAE /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 126775E6DBD7F206D03951B0 /* ContentView.swift */; };
+		51A536A05761FB6BE7F04FE5 /* IPhoneDeviceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B11E334827570E50F6208754 /* IPhoneDeviceManager.swift */; };
+		5540FC52E6ED0EA0032A2FA9 /* libmtp.9.dylib in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 879810D6B2241028FD3061FD /* libmtp.9.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		555E414F0A157A75A05798AA /* libmtp.9.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = 879810D6B2241028FD3061FD /* libmtp.9.dylib */; };
+		5EB6A753BD8A126EDAD13781 /* FileProviderADBClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08B3FDC2632A51A193A587A7 /* FileProviderADBClient.swift */; };
+		609B3AF24429D74391E0664A /* UniformTypeIdentifiers.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 32128AC5452E4A4CCF09D731 /* UniformTypeIdentifiers.framework */; };
+		699D6466FE0B363BAB5D5EE9 /* CordedSharedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1088A507D32E9F60B727522 /* CordedSharedModels.swift */; };
+		724E874FD7CB0CB58D894F5F /* AndroidDeviceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 045F5C6F30547CCE7D6ACFC2 /* AndroidDeviceManager.swift */; };
+		7BAD3FDD8493673CC8B6DDEE /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8851C038FCB4DB78AD758A44 /* CoreMedia.framework */; };
+		7CEEDA53C2D5F8FFE9DDF4A0 /* SharedConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 515EC739986816F5340CDF95 /* SharedConstants.swift */; };
+		849BC766BB7DECD1A8D86CBB /* AppKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 833B91421309B19E06605331 /* AppKit.framework */; };
+		84FA4B40849B3F8524C490A2 /* CordedSharedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1088A507D32E9F60B727522 /* CordedSharedModels.swift */; };
+		862B96DC745F5C6514EAA0AE /* TransferCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C3EEBDF8AA5216953A902E5 /* TransferCoordinator.swift */; };
+		93B0AF9B14770DD9B389EBD3 /* UniformTypeIdentifiers.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 32128AC5452E4A4CCF09D731 /* UniformTypeIdentifiers.framework */; };
+		9471EB41B4AB17930328420A /* QuickLookThumbnailing.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 62169BBA124F4728FD6A4B59 /* QuickLookThumbnailing.framework */; };
+		9DCE9CBC910E41353E833C9E /* SupportPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C23726578BC7E526CA2D7AEE /* SupportPopoverView.swift */; };
+		A96E77CA88C7532394C84974 /* SettingsPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 232B406E12157BFDF481153A /* SettingsPopoverView.swift */; };
+		AD88F098DA2631A710741920 /* FloatingActionPillView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A6BAC3BD32618B6326BE8D0 /* FloatingActionPillView.swift */; };
+		B05B230A5DC9C1C67D3570C7 /* FileProviderExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1DA424B7F60737156158190 /* FileProviderExtension.swift */; };
+		B0B6C14A5D2BC9C5A8757B5E /* FileProviderItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CD0801484FF044D5236386C /* FileProviderItem.swift */; };
+		B1C53EC7C8FA97F71A08F494 /* MediaItemViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA12E2973AD00E36D91FAF41 /* MediaItemViews.swift */; };
+		B91A253AA2CFC8718E3A8770 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4FF657D6889810F6BC1D0800 /* Assets.xcassets */; };
+		BF67905BE70732C0515E3677 /* MediaItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5184240B1C28F84DDA7FCED /* MediaItem.swift */; };
+		C698C994FE4C796FB22044B7 /* ConnectedDevice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ED45A390E40444B08017883 /* ConnectedDevice.swift */; };
+		D3AB3172AADC43410B9F8226 /* SharedConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 515EC739986816F5340CDF95 /* SharedConstants.swift */; };
+		E2EDB69F701D976D6A2164B9 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AB3DEAD694CAD721E45757D1 /* AVFoundation.framework */; };
+		E50F108A058FF9D5B7BEBD6E /* MTPBridge.c in Sources */ = {isa = PBXBuildFile; fileRef = B3E32B0EA8B49F149C54F536 /* MTPBridge.c */; };
+		F74060F6E639C17A27A36568 /* libusb-1.0.0.dylib in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 7973EC0C86409036B2E91169 /* libusb-1.0.0.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		FC28756D5250E559D0E38F2E /* SafeFileTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2D42115ABBB94B228B86322 /* SafeFileTransfer.swift */; };
+		FE0AE63A1B265CF36BA070DD /* FileProvider.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5EDF96DB5FEFAAE106976298 /* FileProvider.framework */; };
+		FF4E7C0431BE8B5DC1ECA81B /* ImageCaptureCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FF84A140FF0C71A900845424 /* ImageCaptureCore.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		1C41075D97694A0F92BE3BB4 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 4713DF46A0C347E3417B3B5E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8435CA3513AAE9449D1CAC78;
+			remoteInfo = CordedFileProvider;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		18F3FEEFD12146B1BC007087 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				0733902132DD75453D5277E5 /* CordedFileProvider.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C5F1A5EAC88AECFD4624B4B0 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				5540FC52E6ED0EA0032A2FA9 /* libmtp.9.dylib in Embed Frameworks */,
+				F74060F6E639C17A27A36568 /* libusb-1.0.0.dylib in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		045F5C6F30547CCE7D6ACFC2 /* AndroidDeviceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AndroidDeviceManager.swift; sourceTree = "<group>"; };
+		073BFDA09CBEAB2D683A16C8 /* LocalMediaThumbnailer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalMediaThumbnailer.swift; sourceTree = "<group>"; };
+		08B3FDC2632A51A193A587A7 /* FileProviderADBClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileProviderADBClient.swift; sourceTree = "<group>"; };
+		0CE830D7D62443F43778EDBF /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		126775E6DBD7F206D03951B0 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		1A6BAC3BD32618B6326BE8D0 /* FloatingActionPillView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatingActionPillView.swift; sourceTree = "<group>"; };
+		1C3EEBDF8AA5216953A902E5 /* TransferCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferCoordinator.swift; sourceTree = "<group>"; };
+		232B406E12157BFDF481153A /* SettingsPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsPopoverView.swift; sourceTree = "<group>"; };
+		32128AC5452E4A4CCF09D731 /* UniformTypeIdentifiers.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UniformTypeIdentifiers.framework; path = System/Library/Frameworks/UniformTypeIdentifiers.framework; sourceTree = SDKROOT; };
+		3ED45A390E40444B08017883 /* ConnectedDevice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectedDevice.swift; sourceTree = "<group>"; };
+		4BE86C9A06693F5D31D72362 /* HeroDeviceStripView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeroDeviceStripView.swift; sourceTree = "<group>"; };
+		4FF657D6889810F6BC1D0800 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		515EC739986816F5340CDF95 /* SharedConstants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedConstants.swift; sourceTree = "<group>"; };
+		5EDF96DB5FEFAAE106976298 /* FileProvider.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = FileProvider.framework; path = System/Library/Frameworks/FileProvider.framework; sourceTree = SDKROOT; };
+		60089CCA89FC256460D2D683 /* MenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarView.swift; sourceTree = "<group>"; };
+		62169BBA124F4728FD6A4B59 /* QuickLookThumbnailing.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuickLookThumbnailing.framework; path = System/Library/Frameworks/QuickLookThumbnailing.framework; sourceTree = SDKROOT; };
+		7973EC0C86409036B2E91169 /* libusb-1.0.0.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = "libusb-1.0.0.dylib"; path = "Vendor/lib/libusb-1.0.0.dylib"; sourceTree = "<group>"; };
+		7CD0801484FF044D5236386C /* FileProviderItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileProviderItem.swift; sourceTree = "<group>"; };
+		7F0139F7455880A82EB3CB61 /* Corded.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Corded.entitlements; sourceTree = "<group>"; };
+		81DBE0FE4C2D402A18F4BFE1 /* MTPBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MTPBridge.h; sourceTree = "<group>"; };
+		833B91421309B19E06605331 /* AppKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppKit.framework; path = System/Library/Frameworks/AppKit.framework; sourceTree = SDKROOT; };
+		85645EF79CE84F15AA4AE8F8 /* CordedFileProvider.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CordedFileProvider.entitlements; sourceTree = "<group>"; };
+		879810D6B2241028FD3061FD /* libmtp.9.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = libmtp.9.dylib; path = Vendor/lib/libmtp.9.dylib; sourceTree = "<group>"; };
+		8851C038FCB4DB78AD758A44 /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
+		8D48C41EA29FA2F0CB620552 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		AAD5F8EE2A0E4E5601F8A1CC /* CordedApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CordedApp.swift; sourceTree = "<group>"; };
+		AB3DEAD694CAD721E45757D1 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
+		B11E334827570E50F6208754 /* IPhoneDeviceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDeviceManager.swift; sourceTree = "<group>"; };
+		B1DA424B7F60737156158190 /* FileProviderExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileProviderExtension.swift; sourceTree = "<group>"; };
+		B2D42115ABBB94B228B86322 /* SafeFileTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafeFileTransfer.swift; sourceTree = "<group>"; };
+		B3E32B0EA8B49F149C54F536 /* MTPBridge.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = MTPBridge.c; sourceTree = "<group>"; };
+		B844DEC11A6A07AC7DFCFF93 /* CordedFileProvider.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CordedFileProvider.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		C23726578BC7E526CA2D7AEE /* SupportPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SupportPopoverView.swift; sourceTree = "<group>"; };
+		E7640103F3F4185AB90B08BE /* Corded-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Corded-Bridging-Header.h"; sourceTree = "<group>"; };
+		E897F10F5B9D3BA010B3062E /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
+		E93EF75652357B63131845C1 /* FileProviderEnumerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileProviderEnumerator.swift; sourceTree = "<group>"; };
+		EBEF1281DD214661C453F571 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
+		EE3A8790A91658B98CDB434D /* Corded.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Corded.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F1088A507D32E9F60B727522 /* CordedSharedModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CordedSharedModels.swift; sourceTree = "<group>"; };
+		F5184240B1C28F84DDA7FCED /* MediaItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaItem.swift; sourceTree = "<group>"; };
+		F5C74F0199759AA684723B38 /* ADBSetupCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ADBSetupCardView.swift; sourceTree = "<group>"; };
+		FA12E2973AD00E36D91FAF41 /* MediaItemViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaItemViews.swift; sourceTree = "<group>"; };
+		FF84A140FF0C71A900845424 /* ImageCaptureCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ImageCaptureCore.framework; path = System/Library/Frameworks/ImageCaptureCore.framework; sourceTree = SDKROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		8F9BD20B1FE08E9D6CEC3ADD /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2AD9AFFF6250D191F31B8272 /* FileProvider.framework in Frameworks */,
+				93B0AF9B14770DD9B389EBD3 /* UniformTypeIdentifiers.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B648AD6E5ABC6392E3A83BC5 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				555E414F0A157A75A05798AA /* libmtp.9.dylib in Frameworks */,
+				15FA8353C9FD8337B204F55C /* libusb-1.0.0.dylib in Frameworks */,
+				FF4E7C0431BE8B5DC1ECA81B /* ImageCaptureCore.framework in Frameworks */,
+				FE0AE63A1B265CF36BA070DD /* FileProvider.framework in Frameworks */,
+				609B3AF24429D74391E0664A /* UniformTypeIdentifiers.framework in Frameworks */,
+				9471EB41B4AB17930328420A /* QuickLookThumbnailing.framework in Frameworks */,
+				E2EDB69F701D976D6A2164B9 /* AVFoundation.framework in Frameworks */,
+				7BAD3FDD8493673CC8B6DDEE /* CoreMedia.framework in Frameworks */,
+				849BC766BB7DECD1A8D86CBB /* AppKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1D6FC004D532216AFE6604FD /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				EBEF1281DD214661C453F571 /* AppIcon.icns */,
+				4FF657D6889810F6BC1D0800 /* Assets.xcassets */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		2A3EA76A22E9DDFE36474B52 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				EE3A8790A91658B98CDB434D /* Corded.app */,
+				B844DEC11A6A07AC7DFCFF93 /* CordedFileProvider.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		2E5424AFB68A5E9FD71A6A40 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				833B91421309B19E06605331 /* AppKit.framework */,
+				AB3DEAD694CAD721E45757D1 /* AVFoundation.framework */,
+				8851C038FCB4DB78AD758A44 /* CoreMedia.framework */,
+				5EDF96DB5FEFAAE106976298 /* FileProvider.framework */,
+				FF84A140FF0C71A900845424 /* ImageCaptureCore.framework */,
+				879810D6B2241028FD3061FD /* libmtp.9.dylib */,
+				7973EC0C86409036B2E91169 /* libusb-1.0.0.dylib */,
+				62169BBA124F4728FD6A4B59 /* QuickLookThumbnailing.framework */,
+				32128AC5452E4A4CCF09D731 /* UniformTypeIdentifiers.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		3EA163005B37E34F8B751178 /* Managers */ = {
+			isa = PBXGroup;
+			children = (
+				045F5C6F30547CCE7D6ACFC2 /* AndroidDeviceManager.swift */,
+				B11E334827570E50F6208754 /* IPhoneDeviceManager.swift */,
+				073BFDA09CBEAB2D683A16C8 /* LocalMediaThumbnailer.swift */,
+				1C3EEBDF8AA5216953A902E5 /* TransferCoordinator.swift */,
+			);
+			path = Managers;
+			sourceTree = "<group>";
+		};
+		4D97D86E20E947369DF75BA5 = {
+			isa = PBXGroup;
+			children = (
+				E8A1258FF94AF6001A063629 /* Corded */,
+				81D32E887D62EEFD27D0C94D /* CordedFileProvider */,
+				DE09CDEA7EE0F63150515CD7 /* Shared */,
+				2E5424AFB68A5E9FD71A6A40 /* Frameworks */,
+				2A3EA76A22E9DDFE36474B52 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		81D32E887D62EEFD27D0C94D /* CordedFileProvider */ = {
+			isa = PBXGroup;
+			children = (
+				85645EF79CE84F15AA4AE8F8 /* CordedFileProvider.entitlements */,
+				E93EF75652357B63131845C1 /* FileProviderEnumerator.swift */,
+				B1DA424B7F60737156158190 /* FileProviderExtension.swift */,
+				7CD0801484FF044D5236386C /* FileProviderItem.swift */,
+				8D48C41EA29FA2F0CB620552 /* Info.plist */,
+			);
+			path = CordedFileProvider;
+			sourceTree = "<group>";
+		};
+		93B70D73F97495F66299B1FB /* Bridge */ = {
+			isa = PBXGroup;
+			children = (
+				B3E32B0EA8B49F149C54F536 /* MTPBridge.c */,
+				81DBE0FE4C2D402A18F4BFE1 /* MTPBridge.h */,
+			);
+			path = Bridge;
+			sourceTree = "<group>";
+		};
+		9F86C20592C493B2757ED898 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				F5C74F0199759AA684723B38 /* ADBSetupCardView.swift */,
+				126775E6DBD7F206D03951B0 /* ContentView.swift */,
+				E897F10F5B9D3BA010B3062E /* DesignSystem.swift */,
+				1A6BAC3BD32618B6326BE8D0 /* FloatingActionPillView.swift */,
+				4BE86C9A06693F5D31D72362 /* HeroDeviceStripView.swift */,
+				FA12E2973AD00E36D91FAF41 /* MediaItemViews.swift */,
+				60089CCA89FC256460D2D683 /* MenuBarView.swift */,
+				232B406E12157BFDF481153A /* SettingsPopoverView.swift */,
+				C23726578BC7E526CA2D7AEE /* SupportPopoverView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		B3BB8D8A152D1856A156B8F0 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				3ED45A390E40444B08017883 /* ConnectedDevice.swift */,
+				F5184240B1C28F84DDA7FCED /* MediaItem.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		DE09CDEA7EE0F63150515CD7 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				F1088A507D32E9F60B727522 /* CordedSharedModels.swift */,
+				08B3FDC2632A51A193A587A7 /* FileProviderADBClient.swift */,
+				B2D42115ABBB94B228B86322 /* SafeFileTransfer.swift */,
+				515EC739986816F5340CDF95 /* SharedConstants.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		E8A1258FF94AF6001A063629 /* Corded */ = {
+			isa = PBXGroup;
+			children = (
+				E7640103F3F4185AB90B08BE /* Corded-Bridging-Header.h */,
+				7F0139F7455880A82EB3CB61 /* Corded.entitlements */,
+				AAD5F8EE2A0E4E5601F8A1CC /* CordedApp.swift */,
+				0CE830D7D62443F43778EDBF /* Info.plist */,
+				93B70D73F97495F66299B1FB /* Bridge */,
+				3EA163005B37E34F8B751178 /* Managers */,
+				B3BB8D8A152D1856A156B8F0 /* Models */,
+				1D6FC004D532216AFE6604FD /* Resources */,
+				9F86C20592C493B2757ED898 /* Views */,
+			);
+			path = Corded;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		40A1471924B958E61E2A799C /* Corded */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1039DC454335F14F78A2AE2B /* Build configuration list for PBXNativeTarget "Corded" */;
+			buildPhases = (
+				0B7DC92CCA50215175A79EDA /* Sources */,
+				3CAB9007BD1D68E4BDE73494 /* Resources */,
+				B648AD6E5ABC6392E3A83BC5 /* Frameworks */,
+				18F3FEEFD12146B1BC007087 /* Embed Foundation Extensions */,
+				C5F1A5EAC88AECFD4624B4B0 /* Embed Frameworks */,
+				86A1E5BE7FBB97F72BAECC59 /* Bundle Signed ADB & Verify Embedded Dylibs */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				ED8E8996C577F342F7737E16 /* PBXTargetDependency */,
+			);
+			name = Corded;
+			packageProductDependencies = (
+			);
+			productName = Corded;
+			productReference = EE3A8790A91658B98CDB434D /* Corded.app */;
+			productType = "com.apple.product-type.application";
+		};
+		8435CA3513AAE9449D1CAC78 /* CordedFileProvider */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 17E30743DB5A2FAA8B6E8FED /* Build configuration list for PBXNativeTarget "CordedFileProvider" */;
+			buildPhases = (
+				CBC5139498A77CC60C4ACC01 /* Sources */,
+				8F9BD20B1FE08E9D6CEC3ADD /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CordedFileProvider;
+			packageProductDependencies = (
+			);
+			productName = CordedFileProvider;
+			productReference = B844DEC11A6A07AC7DFCFF93 /* CordedFileProvider.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		4713DF46A0C347E3417B3B5E /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					40A1471924B958E61E2A799C = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Manual;
+					};
+					8435CA3513AAE9449D1CAC78 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Manual;
+					};
+				};
+			};
+			buildConfigurationList = 9857EA486CC478BA3368EA31 /* Build configuration list for PBXProject "Corded" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 4D97D86E20E947369DF75BA5;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 2A3EA76A22E9DDFE36474B52 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				40A1471924B958E61E2A799C /* Corded */,
+				8435CA3513AAE9449D1CAC78 /* CordedFileProvider */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		3CAB9007BD1D68E4BDE73494 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2BB9B276E1C923A91BDBEE03 /* AppIcon.icns in Resources */,
+				B91A253AA2CFC8718E3A8770 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		86A1E5BE7FBB97F72BAECC59 /* Bundle Signed ADB & Verify Embedded Dylibs */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle Signed ADB & Verify Embedded Dylibs";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -euo pipefail\n\nRES_DIR=\"${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nFW_DIR=\"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\nBIN_PATH=\"${BUILT_PRODUCTS_DIR}/${EXECUTABLE_PATH}\"\n\nmkdir -p \"${RES_DIR}\" \"${FW_DIR}\"\n\n# Copy standalone arm64 adb binary into main app AND FileProvider extension Resources\ncp -f \"${PROJECT_DIR}/Vendor/bin/adb\" \"${RES_DIR}/adb\"\nchmod 755 \"${RES_DIR}/adb\"\n\nAPPEX_PATH=\"${BUILT_PRODUCTS_DIR}/${PLUGINS_FOLDER_PATH}/CordedFileProvider.appex\"\nif [ -d \"${APPEX_PATH}\" ]; then\n  mkdir -p \"${APPEX_PATH}/Contents/Resources\"\n  cp -f \"${PROJECT_DIR}/Vendor/bin/adb\" \"${APPEX_PATH}/Contents/Resources/adb\"\n  chmod 755 \"${APPEX_PATH}/Contents/Resources/adb\"\nfi\n\n# Ensure vendored dylibs exist in Contents/Frameworks with self-contained install names\ncp -f \"${PROJECT_DIR}/Vendor/lib/libusb-1.0.0.dylib\" \"${FW_DIR}/libusb-1.0.0.dylib\"\ncp -f \"${PROJECT_DIR}/Vendor/lib/libmtp.9.dylib\" \"${FW_DIR}/libmtp.9.dylib\"\nchmod 755 \"${FW_DIR}/libusb-1.0.0.dylib\" \"${FW_DIR}/libmtp.9.dylib\"\n\ninstall_name_tool -id \"@rpath/libusb-1.0.0.dylib\" \"${FW_DIR}/libusb-1.0.0.dylib\"\ninstall_name_tool -id \"@rpath/libmtp.9.dylib\" \"${FW_DIR}/libmtp.9.dylib\"\ninstall_name_tool -change \"/opt/homebrew/opt/libusb/lib/libusb-1.0.0.dylib\" \"@loader_path/libusb-1.0.0.dylib\" \"${FW_DIR}/libmtp.9.dylib\" || true\n\n# Fix any accidental Homebrew path on the main binary\nif otool -L \"${BIN_PATH}\" | grep -q \"/opt/homebrew\"; then\n  for lib in $(otool -L \"${BIN_PATH}\" | awk '/\\/opt\\/homebrew/ {print $1}'); do\n    base=$(basename \"${lib}\")\n    install_name_tool -change \"${lib}\" \"@rpath/${base}\" \"${BIN_PATH}\"\n  done\nfi\n\n# Strip Finder/quarantine/provenance xattrs so codesign succeeds cleanly\nAPP_BUNDLE=\"${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}\"\nxattr -cr \"${APP_BUNDLE}\" || true\n\n# Ad-hoc sign bundled binaries, extension, and app with strict offline entitlements\ncodesign --force --sign - \"${FW_DIR}/libusb-1.0.0.dylib\"\ncodesign --force --sign - \"${FW_DIR}/libmtp.9.dylib\"\ncodesign --force --sign - \"${RES_DIR}/adb\"\n\nif [ -d \"${APPEX_PATH}\" ]; then\n  xattr -cr \"${APPEX_PATH}\" || true\n  codesign --force --sign - \"${APPEX_PATH}/Contents/Resources/adb\"\n  codesign --force --sign - --entitlements \"${PROJECT_DIR}/CordedFileProvider/CordedFileProvider.entitlements\" \"${APPEX_PATH}\"\nfi\n\nxattr -cr \"${APP_BUNDLE}\" || true\ncodesign --force --sign - --entitlements \"${PROJECT_DIR}/Corded/Corded.entitlements\" \"${APP_BUNDLE}\" || true\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		0B7DC92CCA50215175A79EDA /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2EAA8E14E64664F47B42B80C /* ADBSetupCardView.swift in Sources */,
+				724E874FD7CB0CB58D894F5F /* AndroidDeviceManager.swift in Sources */,
+				C698C994FE4C796FB22044B7 /* ConnectedDevice.swift in Sources */,
+				4DE4F14208383796B0465AAE /* ContentView.swift in Sources */,
+				1659E0087B5A213135F868C2 /* CordedApp.swift in Sources */,
+				699D6466FE0B363BAB5D5EE9 /* CordedSharedModels.swift in Sources */,
+				4864650F7FBA1C59ED79B624 /* DesignSystem.swift in Sources */,
+				392644459319AC1F79BF87E3 /* FileProviderADBClient.swift in Sources */,
+				AD88F098DA2631A710741920 /* FloatingActionPillView.swift in Sources */,
+				274B3CDD6FED4B41C1D58532 /* HeroDeviceStripView.swift in Sources */,
+				51A536A05761FB6BE7F04FE5 /* IPhoneDeviceManager.swift in Sources */,
+				456CB1F2B00D0307C910541C /* LocalMediaThumbnailer.swift in Sources */,
+				E50F108A058FF9D5B7BEBD6E /* MTPBridge.c in Sources */,
+				BF67905BE70732C0515E3677 /* MediaItem.swift in Sources */,
+				B1C53EC7C8FA97F71A08F494 /* MediaItemViews.swift in Sources */,
+				30ACFFC86FB400740E7E8B08 /* MenuBarView.swift in Sources */,
+				FC28756D5250E559D0E38F2E /* SafeFileTransfer.swift in Sources */,
+				A96E77CA88C7532394C84974 /* SettingsPopoverView.swift in Sources */,
+				D3AB3172AADC43410B9F8226 /* SharedConstants.swift in Sources */,
+				9DCE9CBC910E41353E833C9E /* SupportPopoverView.swift in Sources */,
+				862B96DC745F5C6514EAA0AE /* TransferCoordinator.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CBC5139498A77CC60C4ACC01 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				84FA4B40849B3F8524C490A2 /* CordedSharedModels.swift in Sources */,
+				5EB6A753BD8A126EDAD13781 /* FileProviderADBClient.swift in Sources */,
+				1B632C2F8D87C9061B6082FD /* FileProviderEnumerator.swift in Sources */,
+				B05B230A5DC9C1C67D3570C7 /* FileProviderExtension.swift in Sources */,
+				B0B6C14A5D2BC9C5A8757B5E /* FileProviderItem.swift in Sources */,
+				481FAD2D27B5809ED624FBF6 /* SafeFileTransfer.swift in Sources */,
+				7CEEDA53C2D5F8FFE9DDF4A0 /* SharedConstants.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		ED8E8996C577F342F7737E16 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8435CA3513AAE9449D1CAC78 /* CordedFileProvider */;
+			targetProxy = 1C41075D97694A0F92BE3BB4 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		26BAB726A402F9F16283F905 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CordedFileProvider/CordedFileProvider.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = CordedFileProvider/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.corded.app.fileprovider;
+				PRODUCT_NAME = CordedFileProvider;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		32F3A803B8CCACA789F67169 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Corded/Corded.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Vendor/lib\"",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/include",
+					"$(PROJECT_DIR)/Corded/Bridge",
+				);
+				INFOPLIST_FILE = Corded/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/lib",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.corded.app;
+				PRODUCT_NAME = Corded;
+				SDKROOT = macosx;
+				SWIFT_OBJC_BRIDGING_HEADER = "Corded/Corded-Bridging-Header.h";
+			};
+			name = Debug;
+		};
+		42ADFF0C7200067A519FB1C6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 2;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0.1;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.9;
+			};
+			name = Release;
+		};
+		C1C2818D144E03F583148C70 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 2;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0.1;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = NO;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.9;
+			};
+			name = Debug;
+		};
+		D579FF7F72F9ABD39B98C5C7 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = CordedFileProvider/CordedFileProvider.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = CordedFileProvider/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.corded.app.fileprovider;
+				PRODUCT_NAME = CordedFileProvider;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		F617855960166A44BC4210E4 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Corded/Corded.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Vendor/lib\"",
+				);
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/include",
+					"$(PROJECT_DIR)/Corded/Bridge",
+				);
+				INFOPLIST_FILE = Corded/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Vendor/lib",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.corded.app;
+				PRODUCT_NAME = Corded;
+				SDKROOT = macosx;
+				SWIFT_OBJC_BRIDGING_HEADER = "Corded/Corded-Bridging-Header.h";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1039DC454335F14F78A2AE2B /* Build configuration list for PBXNativeTarget "Corded" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				32F3A803B8CCACA789F67169 /* Debug */,
+				F617855960166A44BC4210E4 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		17E30743DB5A2FAA8B6E8FED /* Build configuration list for PBXNativeTarget "CordedFileProvider" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				26BAB726A402F9F16283F905 /* Debug */,
+				D579FF7F72F9ABD39B98C5C7 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		9857EA486CC478BA3368EA31 /* Build configuration list for PBXProject "Corded" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C1C2818D144E03F583148C70 /* Debug */,
+				42ADFF0C7200067A519FB1C6 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 4713DF46A0C347E3417B3B5E /* Project object */;
+}

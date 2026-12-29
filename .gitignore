@@ -1,0 +1,71 @@
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Build & release artifacts (publish DMGs via GitHub Releases, never in Git)
+build/
+dist/
+DerivedData/
+.build/
+.swiftpm/
+*.dmg
+*.pkg
+*.zip
+*.app/
+*.appex/
+*.xcarchive/
+*.dSYM/
+*.dSYM.zip
+*.ipa
+
+# Xcode user state & temporary build files
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.moved-aside
+*.hmap
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+*.xcuserdatad/
+*.xcconfig.local
+
+# Signing certificates, provisioning profiles, and local secrets
+*.p12
+*.cer
+*.crt
+*.key
+*.pem
+*.mobileprovision
+*.provisionprofile
+*.entitlements.local
+ExportOptions.plist
+.env
+.env.*
+
+# Vendored third-party binaries & libraries (populate locally from Homebrew; see README)
+Vendor/bin/
+Vendor/lib/
+Vendor/include/
+*.dylib
+*.so
+*.a
+
+# Editor & temporary files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local personal notes & future roadmap (never upload to GitHub)
+FUTURE_FEATURES.md
