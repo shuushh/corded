@@ -23,6 +23,114 @@ struct VisualEffectView: NSViewRepresentable {
     }
 }
 
+/// Captures empty-area drags and double-clicks on the custom header bar so double-clicking
+/// smoothly fills the screen (or restores the previous window frame) just like a native macOS title bar.
+struct WindowHeaderInteractionView: NSViewRepresentable {
+    func makeNSView(context: Context) -> HeaderInteractionNSView {
+        HeaderInteractionNSView()
+    }
+
+    func updateNSView(_ nsView: HeaderInteractionNSView, context: Context) {}
+
+    final class HeaderInteractionNSView: NSView {
+        private var savedRestoreFrame: NSRect?
+        private var titleBarDoubleClickMonitor: Any?
+
+        override var mouseDownCanMoveWindow: Bool { true }
+
+        deinit {
+            removeMonitor()
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                removeMonitor()
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            installMonitorIfNeeded()
+        }
+
+        private func installMonitorIfNeeded() {
+            guard titleBarDoubleClickMonitor == nil else { return }
+            titleBarDoubleClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self,
+                      let window = self.window,
+                      event.window === window,
+                      event.clickCount == 2 else {
+                    return event
+                }
+                let loc = event.locationInWindow
+                // Top system traffic-light strip (right of the red/yellow/green buttons)
+                if loc.y >= window.contentLayoutRect.maxY && loc.x > 78 {
+                    self.handleTitleBarDoubleClick(on: window)
+                    return nil
+                }
+                return event
+            }
+        }
+
+        private func removeMonitor() {
+            if let monitor = titleBarDoubleClickMonitor {
+                NSEvent.removeMonitor(monitor)
+                titleBarDoubleClickMonitor = nil
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let window else {
+                super.mouseDown(with: event)
+                return
+            }
+
+            if event.clickCount == 2 {
+                handleTitleBarDoubleClick(on: window)
+            } else if event.clickCount == 1 {
+                window.performDrag(with: event)
+            }
+        }
+
+        private func handleTitleBarDoubleClick(on window: NSWindow) {
+            let globalPrefs = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)
+            let action = (globalPrefs?["AppleActionOnDoubleClick"] as? String) ?? "Maximize"
+
+            if action == "None" {
+                return
+            }
+            if action == "Minimize" {
+                window.miniaturize(nil)
+                return
+            }
+
+            guard let screen = window.screen ?? NSScreen.main else {
+                window.performZoom(nil)
+                return
+            }
+
+            let targetFrame = screen.visibleFrame
+            let current = window.frame
+            let isAlreadyFilled =
+                abs(current.origin.x - targetFrame.origin.x) <= 6 &&
+                abs(current.origin.y - targetFrame.origin.y) <= 6 &&
+                abs(current.size.width - targetFrame.size.width) <= 6 &&
+                abs(current.size.height - targetFrame.size.height) <= 6
+
+            if isAlreadyFilled, let restore = savedRestoreFrame {
+                savedRestoreFrame = nil
+                window.setFrame(restore, display: true, animate: true)
+            } else if !isAlreadyFilled {
+                savedRestoreFrame = current
+                window.setFrame(targetFrame, display: true, animate: true)
+            } else {
+                window.performZoom(nil)
+            }
+        }
+    }
+}
+
 /// Cohesive, refined palette inspired by Raycast, Arc, and pro cinema ingest utilities.
 enum PDTheme {
     // Semantic transport & status tones (avoiding raw default macOS blue everywhere)

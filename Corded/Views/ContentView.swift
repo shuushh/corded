@@ -15,7 +15,7 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { windowGeo in
-            ZStack(alignment: .bottom) {
+            ZStack {
                 // Subtle native macOS frosted canvas
                 VisualEffectView(material: .underWindowBackground, blendingMode: .behindWindow)
                     .ignoresSafeArea()
@@ -51,16 +51,13 @@ struct ContentView: View {
                     // Main Timeline Media Canvas
                     mediaCanvas
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    // Docked full-width macOS Footer Bar (destination folder + Copy to Mac actions)
+                    FloatingActionPillView(coordinator: coordinator)
                 }
                 .frame(width: windowGeo.size.width, height: windowGeo.size.height, alignment: .top)
                 .animation(.snappy(duration: 0.22), value: coordinator.showADBSetupCard)
                 .animation(.snappy(duration: 0.22), value: coordinator.bannerNotice)
-
-                // Floating Glass Action Pill (Bottom Center)
-                FloatingActionPillView(coordinator: coordinator)
-                    .frame(maxWidth: max(320, windowGeo.size.width - 32))
-                    .padding(.bottom, 20)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             .frame(width: windowGeo.size.width, height: windowGeo.size.height)
         }
@@ -103,7 +100,7 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 24)
                     .padding(.top, 20)
-                    .padding(.bottom, 108)
+                    .padding(.bottom, 24)
 
                 case .yearOnly:
                     LazyVStack(alignment: .leading, spacing: 28, pinnedViews: []) {
@@ -116,7 +113,7 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 24)
                     .padding(.top, 20)
-                    .padding(.bottom, 108)
+                    .padding(.bottom, 24)
 
                 case .none:
                     mediaItemsCollection(coordinator.filteredMediaItems)

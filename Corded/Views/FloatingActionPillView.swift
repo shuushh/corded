@@ -1,90 +1,151 @@
 import SwiftUI
 
-/// Sleek floating glass capsule at bottom center of the window.
-/// Smoothly adapts between:
-/// - Active Selection Pill (`12 items • 1.4 GB` + destination chip + primary `Copy to Mac` button)
-/// - Live Copy Progress Pill (`Copying to Mac…` + progress bar + `.monospacedDigit()` MB/s + `Cancel`)
-/// - Compact Ready Pill when media is loaded with no selection (`Copy All to Mac` quick action)
+/// Docked full-width macOS footer bar anchored at the bottom of the window.
+/// Keeps destination folder selection, selection summary, live copy progress, and primary
+/// "Copy to Mac" actions cleanly grounded without floating over media thumbnails.
 struct FloatingActionPillView: View {
     @ObservedObject var coordinator: TransferCoordinator
     @Environment(\.colorScheme) private var scheme
 
+    private var visibleSelectedCount: Int {
+        coordinator.filteredMediaItems.reduce(0) { count, item in
+            count + (coordinator.selectedItemIDs.contains(item.id) ? 1 : 0)
+        }
+    }
+
     var body: some View {
         Group {
             if coordinator.progress.isTransferring {
-                copyingPill
-            } else if !coordinator.selectedItemIDs.isEmpty {
-                selectionPill
+                copyingFooter
             } else if !coordinator.filteredMediaItems.isEmpty {
-                quickCopyAllPill
+                actionFooter
+            } else {
+                idleFooter
             }
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: coordinator.progress.isTransferring)
-        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: coordinator.selectedItemIDs.count)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            VisualEffectView(material: .headerView, blendingMode: .withinWindow)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(PDTheme.hairline(scheme))
+                        .frame(height: 0.75)
+                }
+        }
+        .animation(.snappy(duration: 0.2), value: coordinator.progress.isTransferring)
+        .animation(.snappy(duration: 0.18), value: visibleSelectedCount)
     }
 
-    // MARK: - Selection Mode
+    // MARK: - Unified Action Footer (Copy to Mac enabled ONLY when >= 1 file is selected)
 
-    private var selectionPill: some View {
-        HStack(spacing: 12) {
-            Button {
-                coordinator.clearSelection()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(PDTheme.pillSurface(scheme)))
-            }
-            .buttonStyle(.plain)
-            .help("Clear selection")
+    private var actionFooter: some View {
+        let selectedCount = visibleSelectedCount
+        let hasSelection = selectedCount > 0
 
-            HStack(spacing: 6) {
-                Text("\(coordinator.selectedItemIDs.count) \(coordinator.selectedItemIDs.count == 1 ? "item" : "items")")
-                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                    .lineLimit(1)
-                Text("•")
-                    .foregroundStyle(.tertiary)
-                Text(coordinator.selectedTotalSizeText)
-                    .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .fixedSize()
+        return HStack(spacing: 12) {
+            destinationCluster
 
-            Divider()
-                .frame(height: 18)
-                .opacity(0.45)
+            Spacer(minLength: 10)
 
-            destinationChip
+            HStack(spacing: 8) {
+                if hasSelection {
+                    Button {
+                        coordinator.clearSelection()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("Clear")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(PDTheme.pillSurface(scheme)))
+                        .overlay(Capsule().strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("Clear selection")
 
-            Button {
-                coordinator.copySelectedToMac()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.down.to.line.compact")
-                        .font(.system(size: 11.5, weight: .bold))
-                    Text("Copy to Mac")
-                        .font(.system(size: 12.5, weight: .semibold))
+                    HStack(spacing: 5) {
+                        Text("\(selectedCount) \(selectedCount == 1 ? "item" : "items")")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .lineLimit(1)
+                        Text("•")
+                            .foregroundStyle(.tertiary)
+                        Text(coordinator.selectedTotalSizeText)
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .fixedSize()
+                } else {
+                    Button {
+                        coordinator.selectAllVisible()
+                    } label: {
+                        Text("Select All")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(Capsule().fill(PDTheme.pillSurface(scheme)))
+                            .overlay(Capsule().strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("Select all \(coordinator.filteredMediaItems.count) visible files")
                 }
-                .foregroundStyle(PDTheme.primaryCTAForeground(scheme))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 7.5)
-                .background(Capsule().fill(PDTheme.primaryCTABackground(scheme)))
+
+                Button {
+                    coordinator.copySelectedToMac()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.to.line.compact")
+                            .font(.system(size: 11.5, weight: .bold))
+                        Text(hasSelection ? "Copy to Mac (\(selectedCount))" : "Copy to Mac")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(
+                        hasSelection
+                            ? PDTheme.primaryCTAForeground(scheme)
+                            : Color.secondary.opacity(0.65)
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6.5)
+                    .background(
+                        Capsule().fill(
+                            hasSelection
+                                ? PDTheme.primaryCTABackground(scheme)
+                                : PDTheme.pillSurface(scheme)
+                        )
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            hasSelection ? Color.clear : PDTheme.hairline(scheme),
+                            lineWidth: 0.75
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasSelection)
+                .fixedSize()
+                .help(
+                    hasSelection
+                        ? "Copy \(selectedCount) selected file(s) to Mac — originals stay untouched on your phone"
+                        : "Select at least one file to copy to Mac"
+                )
             }
-            .buttonStyle(.plain)
-            .help("Copy selected files to Mac — originals stay untouched on your phone")
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 8)
-        .padding(.vertical, 7)
-        .background(glassPillBackground)
     }
 
     // MARK: - Live Copy Progress Mode
 
-    private var copyingPill: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var copyingFooter: some View {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 12) {
                 ProgressView()
                     .controlSize(.small)
@@ -94,16 +155,19 @@ struct FloatingActionPillView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text("\(coordinator.progress.completedFiles) of \(coordinator.progress.totalFiles) • Originals stay untouched on phone")
+                    Text("\(coordinator.progress.completedFiles) of \(coordinator.progress.totalFiles) • Destination: \(coordinator.abbreviatedDestinationPath) • Originals stay untouched on phone")
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
 
-                Spacer(minLength: 16)
+                Spacer(minLength: 14)
 
                 Text(String(format: "%.1f MB/s", coordinator.progress.speedMBps))
-                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
                     .foregroundStyle(PDTheme.adbTurbo)
+                    .fixedSize()
 
                 Button {
                     coordinator.cancelTransfer()
@@ -116,6 +180,7 @@ struct FloatingActionPillView: View {
                         .overlay(Capsule().strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
             }
 
             GeometryReader { geo in
@@ -128,103 +193,78 @@ struct FloatingActionPillView: View {
                         .animation(.linear(duration: 0.15), value: coordinator.progress.overallFraction)
                 }
             }
-            .frame(height: 4)
+            .frame(height: 3.5)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(minWidth: 360, idealWidth: 480, maxWidth: 500)
-        .background(glassRoundedBackground)
     }
 
-    // MARK: - Subtle Ready Pill (No Selection)
+    // MARK: - Idle Mode (No Phone Connected / Empty View)
 
-    private var quickCopyAllPill: some View {
-        HStack(spacing: 10) {
-            destinationChip
+    private var idleFooter: some View {
+        HStack(spacing: 12) {
+            destinationCluster
 
-            Divider()
-                .frame(height: 16)
-                .opacity(0.4)
+            Spacer(minLength: 10)
 
-            Button {
-                coordinator.selectAllVisible()
-            } label: {
-                Text("Select All")
-                    .font(.system(size: 12, weight: .medium))
+            HStack(spacing: 5) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(PDTheme.adbTurbo)
+                Text("100% Offline • Originals Stay Untouched on Phone")
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
+            .fixedSize()
+        }
+    }
+
+    // MARK: - Shared Destination Cluster
+
+    private var destinationCluster: some View {
+        HStack(spacing: 6) {
+            Text("Save to")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .fixedSize()
 
             Button {
-                coordinator.copyAllToMac()
+                coordinator.chooseDestinationFolder()
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 12))
-                    Text("Copy All to Mac (\(coordinator.filteredMediaItems.count))")
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(PDTheme.selectionRing)
+                    Text(coordinator.abbreviatedDestinationPath)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.88))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 240, alignment: .leading)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(.tertiary)
                 }
-                .foregroundStyle(PDTheme.primaryCTAForeground(scheme))
-                .padding(.horizontal, 13)
-                .padding(.vertical, 6.5)
-                .background(Capsule().fill(PDTheme.primaryCTABackground(scheme)))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(PDTheme.pillSurface(scheme)))
+                .overlay(Capsule().strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
             }
             .buttonStyle(.plain)
-            .help("Copy all visible files to Mac — originals stay untouched on your phone")
-        }
-        .padding(.leading, 10)
-        .padding(.trailing, 7)
-        .padding(.vertical, 6)
-        .background(glassPillBackground)
-    }
+            .help("Click to change Mac destination folder")
 
-    // MARK: - Shared Pieces
-
-    private var destinationChip: some View {
-        Button {
-            coordinator.chooseDestinationFolder()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Text(coordinator.abbreviatedDestinationPath)
+            Button {
+                coordinator.revealDestinationInFinder()
+            } label: {
+                Image(systemName: "arrow.up.forward.square")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 175)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(PDTheme.pillSurface(scheme)))
+                    .overlay(Circle().strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(Capsule().fill(PDTheme.pillSurface(scheme)))
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("Reveal destination folder in Finder")
         }
-        .buttonStyle(.plain)
-        .help("Click to change Mac destination folder")
-    }
-
-    private var glassPillBackground: some View {
-        Capsule()
-            .fill(.regularMaterial)
-            .overlay(
-                Capsule()
-                    .strokeBorder(PDTheme.strongHairline(scheme), lineWidth: 0.75)
-            )
-            .shadow(color: .black.opacity(scheme == .dark ? 0.42 : 0.16), radius: 22, y: 10)
-    }
-
-    private var glassRoundedBackground: some View {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(.regularMaterial)
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(PDTheme.strongHairline(scheme), lineWidth: 0.75)
-            )
-            .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.18), radius: 24, y: 10)
     }
 }

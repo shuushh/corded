@@ -12,17 +12,13 @@ enum SharedConstants {
     static let catalogFilename = "catalog_snapshot.json"
     static let importedMirrorFolderName = "CopiedMirror"
 
-    /// Semantic app version read from Info.plist (`CFBundleShortVersionString` / `CFBundleVersion`).
+    /// App version read from Info.plist (`CFBundleShortVersionString`, e.g. `1.0`, `1.01`, `1.02`, `2.0`).
     static var appVersionString: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.1"
-    }
-
-    static var appBuildString: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "2"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.01"
     }
 
     static var formattedVersion: String {
-        "v\(appVersionString) (\(appBuildString))"
+        "v\(appVersionString)"
     }
 
     /// Resolves the user's real macOS home directory (e.g. `/Users/<name>`) rather than the

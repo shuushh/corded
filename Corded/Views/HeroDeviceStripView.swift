@@ -23,12 +23,15 @@ struct HeroDeviceStripView: View {
         .frame(width: availableWidth, alignment: .leading)
         .clipped()
         .background {
-            VisualEffectView(material: .headerView, blendingMode: .withinWindow)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(PDTheme.hairline(scheme))
-                        .frame(height: 0.75)
-                }
+            ZStack {
+                VisualEffectView(material: .headerView, blendingMode: .withinWindow)
+                WindowHeaderInteractionView()
+            }
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(PDTheme.hairline(scheme))
+                    .frame(height: 0.75)
+            }
         }
     }
 

@@ -65,10 +65,12 @@ struct MenuBarView: View {
                 NSApp.activate(ignoringOtherApps: true)
             }
 
-            Button("Copy All to Mac") {
-                coordinator.copyAllToMac()
+            Button(coordinator.selectedItemIDs.isEmpty
+                   ? "Copy Selected to Mac"
+                   : "Copy Selected to Mac (\(coordinator.selectedItemIDs.count))") {
+                coordinator.copySelectedToMac()
             }
-            .disabled(coordinator.filteredMediaItems.isEmpty || coordinator.progress.isTransferring)
+            .disabled(coordinator.selectedItemIDs.isEmpty || coordinator.progress.isTransferring)
 
             Button("Reveal \(coordinator.abbreviatedDestinationPath)") {
                 coordinator.revealDestinationInFinder()
