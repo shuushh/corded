@@ -9,22 +9,22 @@
 [getcorded.app](https://getcorded.app)
 
 <p>
-  <a href="https://github.com/shuushh/corded/releases/latest">
-    <img src="https://img.shields.io/github/v/release/shuushh/corded?label=Download&color=22C55E&style=flat-square" alt="Latest Release" />
+  <a href="[https://github.com/shuushh/corded/releases/latest](https://github.com/shuushh/corded/releases/latest)">
+    <img src="[https://img.shields.io/github/v/release/shuushh/corded?label=Download&color=22C55E&style=flat-square](https://img.shields.io/github/v/release/shuushh/corded?label=Download&color=22C55E&style=flat-square)" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(M1%E2%80%93M4)-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon (M1–M4)" />
+  <img src="[https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(M1%E2%80%93M4)-111827?style=flat-square&logo=apple&logoColor=white](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(M1%E2%80%93M4)-111827?style=flat-square&logo=apple&logoColor=white)" alt="macOS 14+ Apple Silicon (M1–M4)" />
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square" alt="MIT License" />
+    <img src="[https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square](https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square)" alt="MIT License" />
   </a>
-  <a href="https://ko-fi.com/shuushh">
-    <img src="https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" />
+  <a href="[https://ko-fi.com/shuushh](https://ko-fi.com/shuushh)">
+    <img src="[https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white](https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)" alt="Support on Ko-fi" />
   </a>
 </p>
 
 <br />
 
-<a href="https://github.com/shuushh/corded/releases/latest">
-  <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20Corded.dmg-Latest%20Release%20(Apple%20Silicon)-111827?style=for-the-badge" alt="Download Corded.dmg" />
+<a href="[https://github.com/shuushh/corded/releases/latest](https://github.com/shuushh/corded/releases/latest)">
+  <img src="[https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20Corded.dmg-Latest%20Release%20(Apple%20Silicon)-111827?style=for-the-badge](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20Corded.dmg-Latest%20Release%20(Apple%20Silicon)-111827?style=for-the-badge)" alt="Download Corded.dmg" />
 </a>
 
 <sub>Free &amp; open source · 100% offline · Zero telemetry · macOS 14 Sonoma or newer (M1–M4)</sub>
