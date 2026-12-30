@@ -101,6 +101,11 @@ if [ ! -x "${CREATE_DMG}" ]; then
   exit 1
 fi
 
+DMG_EXTRA_ARGS=()
+if [ -n "${CI:-}" ]; then
+  DMG_EXTRA_ARGS+=(--skip-jenkins)
+fi
+
 "${CREATE_DMG}" \
   --volname "Corded" \
   --volicon "${PROJECT_DIR}/Corded/Resources/AppIcon.icns" \
@@ -111,6 +116,7 @@ fi
   --hide-extension "Corded.app" \
   --app-drop-link 435 185 \
   --no-internet-enable \
+  "${DMG_EXTRA_ARGS[@]}" \
   "${DMG_OUT}" \
   "${STAGE_DIR}"
 

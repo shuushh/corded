@@ -14,9 +14,11 @@ enum SharedConstants {
     static let catalogFilename = "catalog_snapshot.json"
     static let importedMirrorFolderName = "CopiedMirror"
 
+    static let releasesURL = URL(string: "https://github.com/shuushh/corded/releases/latest")!
+
     /// App version read from Info.plist (`CFBundleShortVersionString`, e.g. `1.0`, `1.01`, `1.02`, `2.0`).
     static var appVersionString: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.01"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.02"
     }
 
     static var formattedVersion: String {

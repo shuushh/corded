@@ -51,6 +51,11 @@ struct CordedApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    NSWorkspace.shared.open(SharedConstants.releasesURL)
+                }
+            }
             CommandGroup(replacing: .newItem) {}
         }
 

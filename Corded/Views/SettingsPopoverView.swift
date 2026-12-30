@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct SettingsPopoverView: View {
@@ -179,6 +180,35 @@ struct SettingsPopoverView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+            }
+
+            Divider()
+
+            // Updates (100% Offline)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Updates")
+                            .font(.subheadline.weight(.medium))
+                        Text("Version \(SharedConstants.appVersionString)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Button("Check for Updates…") {
+                        NSWorkspace.shared.open(SharedConstants.releasesURL)
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Open GitHub Releases in your default browser to compare versions")
+                }
+
+                Text("Corded never connects to the internet automatically—clicking opens GitHub Releases in your browser so you can compare versions.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
