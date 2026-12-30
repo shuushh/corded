@@ -1,11 +1,19 @@
 import SwiftUI
 
 struct SettingsPopoverView: View {
+    private enum SettingsTab: String, CaseIterable, Identifiable {
+        case general = "General"
+        case devicesAndFinder = "Devices & Finder"
+
+        var id: String { rawValue }
+    }
+
     @ObservedObject var coordinator: TransferCoordinator
     var onOpenSupport: (() -> Void)? = nil
+
     @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw: String = AppearanceMode.system.rawValue
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedTab: SettingsTab = .general
 
     private var appearanceBinding: Binding<AppearanceMode> {
         Binding(
@@ -16,106 +24,149 @@ struct SettingsPopoverView: View {
         )
     }
 
+    private var finderCacheSizeText: String {
+        if coordinator.finderCacheSummary == "Checking…" {
+            return "Checking…"
+        }
+        if coordinator.finderCachedBytes <= 0 {
+            return "0 KB"
+        }
+        return ByteCountFormatter.string(fromByteCount: coordinator.finderCachedBytes, countStyle: .file)
+    }
+
+    private var androidStatusInfo: (label: String, tint: Color, tooltip: String) {
+        if coordinator.adbState.isAuthorized {
+            return (
+                "ADB Turbo Ready",
+                PDTheme.adbTurbo,
+                "Peak USB-C transfer speed active via local sandboxed ADB."
+            )
+        } else if coordinator.adbState.isUnauthorized {
+            return (
+                "Tap Allow on Phone",
+                PDTheme.warningAmber,
+                "Unlock your Android phone and approve the USB Debugging prompt to enable ADB Turbo."
+            )
+        } else if coordinator.adbState.isUnavailable {
+            return (
+                "ADB Unavailable",
+                PDTheme.warningAmber,
+                coordinator.adbState.unavailableReason ?? "Bundled ADB client is unavailable; using MTP fallback."
+            )
+        } else {
+            return (
+                "MTP Plug-and-Play",
+                Color.secondary.opacity(0.6),
+                "Using standard MTP. Enable USB Debugging on your Android device for faster ADB Turbo transfers."
+            )
+        }
+    }
+
+    private var canShowADBSetupGuide: Bool {
+        coordinator.useFasterADBMode
+            && !coordinator.adbState.isAuthorized
+            && (coordinator.hasAndroidDevice || coordinator.adbState.isUnauthorized || coordinator.adbState.isUnavailable)
+    }
+
     var body: some View {
-        ScrollView {
         VStack(alignment: .leading, spacing: 14) {
-            // Appearance Section
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    sectionLabel("Appearance", icon: "circle.lefthalf.filled")
-                    Spacer()
-                    Text(appearanceBinding.wrappedValue.label)
-                        .font(.system(size: 10.5, weight: .medium))
+            Picker("Settings", selection: $selectedTab) {
+                ForEach(SettingsTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            Group {
+                switch selectedTab {
+                case .general:
+                    generalTab
+                case .devicesAndFinder:
+                    devicesAndFinderTab
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Divider()
+
+            footerRow
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(width: 376)
+        .onAppear {
+            coordinator.finderCacheActionMessage = nil
+            Task { await coordinator.refreshFinderCacheMetrics() }
+        }
+    }
+
+    // MARK: - General Tab
+
+    private var generalTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Appearance
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Appearance")
+                    .font(.subheadline.weight(.medium))
+
+                Picker("Appearance", selection: appearanceBinding) {
+                    Text("Light").tag(AppearanceMode.light)
+                    Text("System").tag(AppearanceMode.system)
+                    Text("Dark").tag(AppearanceMode.dark)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            Divider()
+
+            // Destination Folder
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Destination Folder")
+                    .font(.subheadline.weight(.medium))
+
+                HStack(spacing: 6) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                }
 
-                AppearanceToggleButton(mode: appearanceBinding)
-            }
-
-            // Destination Folder Section
-            VStack(alignment: .leading, spacing: 8) {
-                sectionLabel("Destination Folder", icon: "folder.fill")
-
-                VStack(alignment: .leading, spacing: 8) {
                     Text(coordinator.abbreviatedDestinationPath)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(2)
+                        .font(.callout)
+                        .lineLimit(1)
                         .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(coordinator.destinationURL.path)
 
-                    HStack(spacing: 8) {
-                        Button("Change Folder…") {
-                            coordinator.chooseDestinationFolder()
-                        }
-                        .controlSize(.small)
-
-                        Button("Reveal in Finder") {
-                            coordinator.revealDestinationInFinder()
-                        }
-                        .controlSize(.small)
+                    Button("Change") {
+                        coordinator.chooseDestinationFolder()
                     }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Choose where copied files are saved on your Mac")
+
+                    Button("Reveal") {
+                        coordinator.revealDestinationInFinder()
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Reveal destination folder in Finder")
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(PDTheme.cardSurface(scheme)))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
+
+                Text("Originals always remain untouched on your phone.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
-            // Android ADB Turbo Section
-            VStack(alignment: .leading, spacing: 8) {
-                sectionLabel("Android Transfer Mode", icon: "bolt.fill")
+            Divider()
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle(isOn: $coordinator.useFasterADBMode) {
-                        Text("Use faster ADB mode (Turbo)")
-                            .font(.system(size: 12.5, weight: .medium))
-                    }
-                    .toggleStyle(.checkbox)
+            // Duplicate Policy
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Duplicate Policy")
+                    .font(.subheadline.weight(.medium))
 
-                    HStack(spacing: 8) {
-                        if coordinator.adbState.isAuthorized {
-                            StatusGlowPill(label: "ADB Turbo Ready", tint: PDTheme.adbTurbo, glowing: true)
-                        } else if coordinator.adbState.isUnauthorized {
-                            StatusGlowPill(label: "Tap Allow on Phone", tint: PDTheme.warningAmber, glowing: true)
-                        } else if coordinator.adbState.isUnavailable {
-                            StatusGlowPill(label: "ADB Unavailable", tint: PDTheme.warningAmber, glowing: false)
-                        } else {
-                            StatusGlowPill(label: "MTP Plug-and-Play Active", tint: PDTheme.mtpNeutral, glowing: false)
-                        }
-
-                        Spacer()
-
-                        if coordinator.useFasterADBMode,
-                           !coordinator.adbState.isAuthorized,
-                           (coordinator.hasAndroidDevice || coordinator.adbState.isUnauthorized || coordinator.adbState.isUnavailable) {
-                            Button(coordinator.showADBSetupCard ? "Hide Guide" : "Setup Guide") {
-                                withAnimation(.snappy(duration: 0.2)) {
-                                    coordinator.toggleADBSetupCard()
-                                }
-                                dismiss()
-                            }
-                            .font(.system(size: 11, weight: .medium))
-                            .buttonStyle(.plain)
-                            .foregroundStyle(PDTheme.selectionRing)
-                        }
-                    }
-
-                    if let reason = coordinator.adbState.unavailableReason {
-                        Text(reason)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(PDTheme.cardSurface(scheme)))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
-            }
-
-            // Duplicate Handling
-            VStack(alignment: .leading, spacing: 6) {
-                sectionLabel("Duplicate Policy", icon: "doc.on.doc")
-                Picker("", selection: $coordinator.duplicatePolicy) {
+                Picker("Duplicate Policy", selection: $coordinator.duplicatePolicy) {
                     ForEach(DuplicateResolutionPolicy.allCases) { policy in
                         Text(policy.rawValue).tag(policy)
                     }
@@ -123,161 +174,161 @@ struct SettingsPopoverView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text("Existing files at the destination are never overwritten.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
+        }
+    }
 
-            // Finder Cache & Storage Protection
-            VStack(alignment: .leading, spacing: 8) {
-                sectionLabel("Finder Cache & Storage", icon: "internaldrive")
+    // MARK: - Devices & Finder Tab
 
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .center, spacing: 6) {
-                        Text(coordinator.finderCacheSummary)
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .lineLimit(1)
-                        Spacer()
-                        Text("Auto-evict \(Int(SharedConstants.FinderCachePolicy.autoEvictDelaySeconds))s")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(PDTheme.adbTurbo)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 2.5)
-                            .background(Capsule().fill(PDTheme.adbTurbo.opacity(0.14)))
-                    }
+    private var devicesAndFinderTab: some View {
+        let status = androidStatusInfo
+        let autoEvictSeconds = Int(SharedConstants.FinderCachePolicy.autoEvictDelaySeconds)
+        let standaloneItems = SharedConstants.FinderCachePolicy.maxStandaloneIPhoneItems.formatted()
+        let standaloneIdle = Int(SharedConstants.FinderCachePolicy.standaloneIPhoneIdleSeconds)
 
-                    Text("Automatically frees viewed files and blocks bulk folder downloads or files over \(SharedConstants.FinderCachePolicy.maxSingleFileDisplay) from filling Mac storage.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Divider()
-
-                    Toggle(isOn: $coordinator.standaloneIPhoneFinderEnabled) {
-                        Text("Browse iPhone in Finder when Corded is closed")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .toggleStyle(.checkbox)
-
-                    Text("Optional standalone mode: shows up to the newest \(SharedConstants.FinderCachePolicy.maxStandaloneIPhoneItems.formatted()) iPhone items in Finder after quitting Corded, and automatically frees RAM after \(Int(SharedConstants.FinderCachePolicy.standaloneIPhoneIdleSeconds))s idle or under memory pressure.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 8) {
-                        Button {
-                            coordinator.clearFinderCache()
-                        } label: {
-                            HStack(spacing: 5) {
-                                if coordinator.isClearingFinderCache {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                } else {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                }
-                                Text(coordinator.isClearingFinderCache ? "Clearing…" : "Clear Finder Cache")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                        }
+        return VStack(alignment: .leading, spacing: 14) {
+            // Android Turbo Mode
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .center, spacing: 10) {
+                    Text("Android Turbo Mode")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Toggle("Android Turbo Mode", isOn: $coordinator.useFasterADBMode)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
                         .controlSize(.small)
-                        .disabled(coordinator.isClearingFinderCache)
+                }
 
-                        Spacer()
-                    }
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(status.tint)
+                        .frame(width: 6, height: 6)
 
-                    if let msg = coordinator.finderCacheActionMessage {
-                        Text(msg)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(PDTheme.selectionRing)
-                            .fixedSize(horizontal: false, vertical: true)
+                    Text(status.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    if canShowADBSetupGuide {
+                        Button(coordinator.showADBSetupCard ? "Hide Guide" : "Setup Guide") {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                coordinator.toggleADBSetupCard()
+                            }
+                            dismiss()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .fixedSize()
                     }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(PDTheme.cardSurface(scheme)))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
+                .help(status.tooltip)
             }
 
             Divider()
 
-            // Finder Sidebar + Offline Security Footer
-            HStack(spacing: 8) {
-                Image(systemName: "macwindow.on.rectangle")
-                    .font(.system(size: 12))
-                    .foregroundStyle(PDTheme.selectionRing)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Finder Sidebar • Corded")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text(coordinator.finderDomainStatus)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+            // Standalone iPhone in Finder
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .center, spacing: 10) {
+                    Text("Standalone iPhone in Finder")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Toggle("Standalone iPhone in Finder", isOn: $coordinator.standaloneIPhoneFinderEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                 }
-                Spacer()
-            }
 
-            HStack(spacing: 6) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(PDTheme.adbTurbo)
-                Text("Offline Sandbox • Atomic .part • Originals Untouched on Phone")
+                Text("Browse iPhone in Finder even when Corded is closed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .help(
+                "Shows up to the newest \(standaloneItems) iPhone items in Finder after quitting Corded, and automatically frees memory after \(standaloneIdle)s idle or under memory pressure."
+            )
+
+            Divider()
+
+            // Finder Cache
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text("Finder Cache")
+                        .font(.subheadline.weight(.medium))
+
+                    Spacer()
+
+                    Text(finderCacheSizeText)
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(coordinator.finderCacheSummary)
+
+                    Button {
+                        coordinator.clearFinderCache()
+                    } label: {
+                        if coordinator.isClearingFinderCache {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .frame(width: 32)
+                        } else {
+                            Text("Clear")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(coordinator.isClearingFinderCache)
+                    .fixedSize()
+                    .help("Evict cached Finder previews and temporary staging files")
+                }
+
+                Text(
+                    coordinator.finderCacheActionMessage
+                        ?? "Auto-evicts after \(autoEvictSeconds)s · \(coordinator.finderDomainStatus)"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+            .help(
+                "Automatically frees viewed Finder files after \(autoEvictSeconds)s and blocks bulk folder downloads or files over \(SharedConstants.FinderCachePolicy.maxSingleFileDisplay) from filling Mac storage."
+            )
+        }
+    }
+
+    // MARK: - Compact Footer
+
+    private var footerRow: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "lock.shield")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
+                Text("Corded \(SharedConstants.formattedVersion) · Offline")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
+            .help("Offline Sandbox • Atomic .part transfers • Originals untouched on phone • Apple Silicon (arm64)")
+
+            Spacer()
 
             if let onOpenSupport {
                 Button {
                     onOpenSupport()
                 } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "cup.and.saucer.fill")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(PDTheme.coffeeAccent(scheme))
-                        Text("Buy Me a Coffee")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Spacer()
-                        Text("QR • Ko-fi / Revolut")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        Image(systemName: "qrcode")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7.5)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(PDTheme.cardSurface(scheme)))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
+                    Label("Support", systemImage: "cup.and.saucer")
+                        .font(.caption)
                 }
-                .buttonStyle(.plain)
-            }
-
-            HStack {
-                Text("Corded \(SharedConstants.formattedVersion)")
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-                Spacer()
-                Text("Apple Silicon (arm64)")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.top, 2)
-        }
-        .padding(16)
-        }
-        .frame(width: 315)
-        .frame(maxHeight: 560)
-        .onAppear {
-            coordinator.finderCacheActionMessage = nil
-            Task { await coordinator.refreshFinderCacheMetrics() }
-        }
-    }
-
-    private func sectionLabel(_ title: String, icon: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 10.5, weight: .semibold))
+                .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
-            Text(title.uppercased())
-                .font(.system(size: 10, weight: .bold))
-                .tracking(0.6)
-                .foregroundStyle(.secondary)
+                .help("Buy Me a Coffee (QR for Ko-fi or Revolut)")
+            }
         }
     }
 }
