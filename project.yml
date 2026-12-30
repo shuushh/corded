@@ -1,0 +1,178 @@
+name: Corded
+options:
+  bundleIdPrefix: com.corded
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: NO
+    SWIFT_VERSION: "5.9"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    MARKETING_VERSION: "1.01"
+    CURRENT_PROJECT_VERSION: "2"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+    DEAD_CODE_STRIPPING: YES
+
+targets:
+  Corded:
+    type: application
+    platform: macOS
+    sources:
+      - path: Corded
+      - path: Shared
+    dependencies:
+      - target: CordedFileProvider
+        embed: true
+        codeSign: true
+      - framework: Vendor/lib/libmtp.9.dylib
+        embed: true
+        link: true
+        codeSign: true
+      - framework: Vendor/lib/libusb-1.0.0.dylib
+        embed: true
+        link: true
+        codeSign: true
+      - sdk: ImageCaptureCore.framework
+      - sdk: FileProvider.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: QuickLookThumbnailing.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: AppKit.framework
+    settings:
+      base:
+        PRODUCT_NAME: Corded
+        PRODUCT_BUNDLE_IDENTIFIER: com.corded.app
+        INFOPLIST_FILE: Corded/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Corded/Corded.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Corded/Corded-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/include"
+          - "$(PROJECT_DIR)/Corded/Bridge"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Vendor/lib"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        COMBINE_HIDPI_IMAGES: YES
+    postBuildScripts:
+      - name: Bundle Signed ADB & Verify Embedded Dylibs
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+
+          RES_DIR="${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          FW_DIR="${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}"
+          BIN_PATH="${BUILT_PRODUCTS_DIR}/${EXECUTABLE_PATH}"
+
+          mkdir -p "${RES_DIR}" "${FW_DIR}"
+
+          # Copy standalone arm64 adb binary into main app AND FileProvider extension Resources
+          cp -f "${PROJECT_DIR}/Vendor/bin/adb" "${RES_DIR}/adb"
+          chmod 755 "${RES_DIR}/adb"
+
+          APPEX_PATH="${BUILT_PRODUCTS_DIR}/${PLUGINS_FOLDER_PATH}/CordedFileProvider.appex"
+          if [ -d "${APPEX_PATH}" ]; then
+            mkdir -p "${APPEX_PATH}/Contents/Resources"
+            cp -f "${PROJECT_DIR}/Vendor/bin/adb" "${APPEX_PATH}/Contents/Resources/adb"
+            chmod 755 "${APPEX_PATH}/Contents/Resources/adb"
+          fi
+
+          # Ensure vendored dylibs exist in Contents/Frameworks with self-contained install names
+          cp -f "${PROJECT_DIR}/Vendor/lib/libusb-1.0.0.dylib" "${FW_DIR}/libusb-1.0.0.dylib"
+          cp -f "${PROJECT_DIR}/Vendor/lib/libmtp.9.dylib" "${FW_DIR}/libmtp.9.dylib"
+          chmod 755 "${FW_DIR}/libusb-1.0.0.dylib" "${FW_DIR}/libmtp.9.dylib"
+
+          install_name_tool -id "@rpath/libusb-1.0.0.dylib" "${FW_DIR}/libusb-1.0.0.dylib"
+          install_name_tool -id "@rpath/libmtp.9.dylib" "${FW_DIR}/libmtp.9.dylib"
+          for lib in $(otool -L "${FW_DIR}/libmtp.9.dylib" | awk '/libusb-1\.0\.0\.dylib/ {print $1}'); do
+            if [ "${lib}" != "@loader_path/libusb-1.0.0.dylib" ]; then
+              install_name_tool -change "${lib}" "@loader_path/libusb-1.0.0.dylib" "${FW_DIR}/libmtp.9.dylib"
+            fi
+          done
+
+          # Fix any accidental Homebrew path on the main binary
+          if otool -L "${BIN_PATH}" | grep -q "/opt/homebrew"; then
+            for lib in $(otool -L "${BIN_PATH}" | awk '/\/opt\/homebrew/ {print $1}'); do
+              base=$(basename "${lib}")
+              install_name_tool -change "${lib}" "@rpath/${base}" "${BIN_PATH}"
+            done
+          fi
+
+          # Bundle LICENSE.md, THIRD_PARTY_NOTICES.md, third-party license texts, and About box Credits.rtf
+          LIC_DIR="${RES_DIR}/Licenses"
+          mkdir -p "${LIC_DIR}"
+          cp -f "${PROJECT_DIR}/LICENSE.md" "${LIC_DIR}/LICENSE.md"
+          cp -f "${PROJECT_DIR}/THIRD_PARTY_NOTICES.md" "${LIC_DIR}/THIRD_PARTY_NOTICES.md"
+          if [ -d "${PROJECT_DIR}/Licenses" ]; then
+            cp -f "${PROJECT_DIR}/Licenses/"*.txt "${LIC_DIR}/"
+          fi
+          if [ -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" ]; then
+            cp -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" "${LIC_DIR}/ADB_NOTICE.txt"
+          fi
+          if [ -f "${PROJECT_DIR}/Corded/Resources/Credits.rtf" ]; then
+            cp -f "${PROJECT_DIR}/Corded/Resources/Credits.rtf" "${RES_DIR}/Credits.rtf"
+          fi
+
+          # Strip Finder/quarantine/provenance xattrs so codesign succeeds cleanly
+          APP_BUNDLE="${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}"
+          xattr -cr "${APP_BUNDLE}" || true
+
+          # Ad-hoc sign bundled binaries, extension, and app with strict offline entitlements
+          codesign --force --sign - "${FW_DIR}/libusb-1.0.0.dylib"
+          codesign --force --sign - "${FW_DIR}/libmtp.9.dylib"
+          codesign --force --sign - "${RES_DIR}/adb"
+
+          if [ -d "${APPEX_PATH}" ]; then
+            xattr -cr "${APPEX_PATH}" || true
+            codesign --force --sign - "${APPEX_PATH}/Contents/Resources/adb"
+            codesign --force --sign - --entitlements "${PROJECT_DIR}/CordedFileProvider/CordedFileProvider.entitlements" "${APPEX_PATH}"
+          fi
+
+          xattr -cr "${APP_BUNDLE}" || true
+          codesign --force --sign - --entitlements "${PROJECT_DIR}/Corded/Corded.entitlements" "${APP_BUNDLE}"
+
+  CordedFileProvider:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: CordedFileProvider
+      - path: Shared
+    dependencies:
+      - sdk: FileProvider.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: ImageCaptureCore.framework
+      - sdk: IOKit.framework
+    settings:
+      base:
+        PRODUCT_NAME: CordedFileProvider
+        PRODUCT_BUNDLE_IDENTIFIER: com.corded.app.fileprovider
+        INFOPLIST_FILE: CordedFileProvider/Info.plist
+        CODE_SIGN_ENTITLEMENTS: CordedFileProvider/CordedFileProvider.entitlements
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+          - "@executable_path/../../../../Frameworks"
+
+schemes:
+  Corded:
+    build:
+      targets:
+        Corded: all
+        CordedFileProvider: all
+    run:
+      config: Debug
+    archive:
+      config: Release
