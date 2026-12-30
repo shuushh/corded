@@ -106,7 +106,7 @@ struct ADBSetupCardView: View {
             HStack(spacing: 6) {
                 Text(number)
                     .font(.system(size: 10, weight: .bold).monospacedDigit())
-                    .foregroundStyle(highlighted ? Color.black : Color.primary)
+                    .foregroundStyle(highlighted ? PDTheme.onSelectionRingInk : Color.primary)
                     .frame(width: 17, height: 17)
                     .background(Circle().fill(highlighted ? PDTheme.selectionRing : Color.primary.opacity(0.14)))
                 Text(title)

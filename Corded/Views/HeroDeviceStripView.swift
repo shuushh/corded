@@ -288,8 +288,12 @@ struct HeroDeviceStripView: View {
                         .background {
                             if active {
                                 Capsule()
-                                    .fill(scheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.85))
-                                    .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.08), radius: 2, y: 1)
+                                    .fill(Color(nsColor: .controlBackgroundColor))
+                                    .shadow(
+                                        color: Color(nsColor: .shadowColor).opacity(scheme == .dark ? 0.30 : 0.12),
+                                        radius: 2,
+                                        y: 1
+                                    )
                             }
                         }
                 }

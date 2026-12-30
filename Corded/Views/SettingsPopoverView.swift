@@ -3,12 +3,36 @@ import SwiftUI
 struct SettingsPopoverView: View {
     @ObservedObject var coordinator: TransferCoordinator
     var onOpenSupport: (() -> Void)? = nil
+    @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw: String = AppearanceMode.system.rawValue
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
+
+    private var appearanceBinding: Binding<AppearanceMode> {
+        Binding(
+            get: { AppearanceMode(rawValue: appearanceModeRaw) ?? .system },
+            set: { newMode in
+                appearanceModeRaw = newMode.rawValue
+                AppearanceMode.applyAppKitAppearance(rawValue: newMode.rawValue)
+            }
+        )
+    }
 
     var body: some View {
         ScrollView {
         VStack(alignment: .leading, spacing: 14) {
+            // Appearance Section
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    sectionLabel("Appearance", icon: "circle.lefthalf.filled")
+                    Spacer()
+                    Text(appearanceBinding.wrappedValue.label)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+
+                AppearanceToggleButton(mode: appearanceBinding)
+            }
+
             // Destination Folder Section
             VStack(alignment: .leading, spacing: 8) {
                 sectionLabel("Destination Folder", icon: "folder.fill")

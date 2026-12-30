@@ -131,6 +131,133 @@ struct WindowHeaderInteractionView: NSViewRepresentable {
     }
 }
 
+/// User-selectable appearance preference stored via `@AppStorage("appearanceMode")`.
+enum AppearanceMode: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    static let storageKey = "appearanceMode"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    @MainActor
+    static func applyAppKitAppearance(rawValue: String) {
+        let mode = AppearanceMode(rawValue: rawValue) ?? .system
+        NSApp?.appearance = mode.nsAppearance
+    }
+}
+
+/// Three-position Light / System / Dark pill toggle:
+/// - Default is `.system` (center).
+/// - Clicking left selects `.light` (or resets to `.system` if `.light` is already active).
+/// - Clicking center resets to `.system`.
+/// - Clicking right selects `.dark` (or resets to `.system` if `.dark` is already active).
+struct AppearanceToggleButton: View {
+    @Binding var mode: AppearanceMode
+    @Environment(\.colorScheme) private var scheme
+    @Namespace private var thumbNamespace
+
+    var body: some View {
+        HStack(spacing: 2) {
+            segmentButton(
+                target: .light,
+                icon: "sun.max.fill",
+                activeTint: Color(red: 0.92, green: 0.62, blue: 0.14),
+                help: mode == .light ? "Light Mode active — click to return to System" : "Switch to Light Mode",
+                accessibilityLabel: "Light Appearance"
+            )
+            segmentButton(
+                target: .system,
+                icon: "circle.lefthalf.filled",
+                activeTint: .primary,
+                help: "Match macOS System Appearance",
+                accessibilityLabel: "System Appearance"
+            )
+            segmentButton(
+                target: .dark,
+                icon: "moon.fill",
+                activeTint: PDTheme.iPhoneUSB,
+                help: mode == .dark ? "Dark Mode active — click to return to System" : "Switch to Dark Mode",
+                accessibilityLabel: "Dark Appearance"
+            )
+        }
+        .padding(3)
+        .background(Capsule().fill(PDTheme.pillSurface(scheme)))
+        .overlay(Capsule().strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
+    }
+
+    private func segmentButton(
+        target: AppearanceMode,
+        icon: String,
+        activeTint: Color,
+        help: String,
+        accessibilityLabel: String
+    ) -> some View {
+        let isActive = (mode == target)
+        return Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                if target == .system {
+                    mode = .system
+                } else {
+                    mode = (mode == target) ? .system : target
+                }
+            }
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(isActive ? activeTint : Color.secondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 24)
+                .background {
+                    if isActive {
+                        Capsule()
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.5)
+                            )
+                            .shadow(
+                                color: Color(nsColor: .shadowColor).opacity(scheme == .dark ? 0.35 : 0.14),
+                                radius: 2.5,
+                                y: 1
+                            )
+                            .matchedGeometryEffect(id: "appearanceThumb", in: thumbNamespace)
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+}
+
 /// Cohesive, refined palette inspired by Raycast, Arc, and pro cinema ingest utilities.
 enum PDTheme {
     // Semantic transport & status tones (avoiding raw default macOS blue everywhere)
@@ -164,30 +291,34 @@ enum PDTheme {
 
     // Selection & accent highlights (crisp seafoam-teal ring — distinct from raw system blue)
     static let selectionRing = Color(red: 0.22, green: 0.82, blue: 0.76)
+    /// High-contrast dark ink for symbols/numbers drawn on top of bright `selectionRing` badges.
+    static let onSelectionRingInk = Color(red: 0.05, green: 0.09, blue: 0.09)
 
-    // Elevated glass hairlines & surfaces
+    // Elevated glass hairlines & surfaces using semantic macOS colors
     static func cardSurface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.035)
+        scheme == .dark
+            ? Color(nsColor: .controlBackgroundColor).opacity(0.42)
+            : Color(nsColor: .controlBackgroundColor).opacity(0.72)
     }
 
     static func pillSurface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055)
+        Color.primary.opacity(scheme == .dark ? 0.08 : 0.055)
     }
 
     static func hairline(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.09)
+        Color(nsColor: .separatorColor).opacity(scheme == .dark ? 0.75 : 0.85)
     }
 
     static func strongHairline(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.14)
+        Color.primary.opacity(scheme == .dark ? 0.20 : 0.16)
     }
 
     static func primaryCTABackground(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(white: 0.95) : Color(red: 0.11, green: 0.12, blue: 0.15)
+        Color(nsColor: .labelColor)
     }
 
     static func primaryCTAForeground(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(red: 0.08, green: 0.09, blue: 0.11) : Color.white
+        Color(nsColor: .windowBackgroundColor)
     }
 
     // Cinema ingest dark video card gradient (replaces generic bright purple placeholders)

@@ -70,7 +70,7 @@ struct MediaGridItemView: View {
                         if isSelected {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 10.5, weight: .bold))
-                                .foregroundStyle(Color.black)
+                                .foregroundStyle(PDTheme.onSelectionRingInk)
                         }
                     }
                     .opacity(isSelected || isHovered ? 1.0 : 0.0)
@@ -127,14 +127,14 @@ struct MediaGridItemView: View {
                 .strokeBorder(
                     isSelected
                         ? PDTheme.selectionRing
-                        : (isHovered ? Color.white.opacity(scheme == .dark ? 0.28 : 0.45) : PDTheme.hairline(scheme)),
+                        : (isHovered ? Color.primary.opacity(scheme == .dark ? 0.30 : 0.28) : PDTheme.hairline(scheme)),
                     lineWidth: isSelected ? 2.25 : 0.75
                 )
         )
         .shadow(
             color: isSelected
                 ? PDTheme.selectionRing.opacity(0.22)
-                : Color.black.opacity(isHovered ? 0.22 : 0.10),
+                : Color(nsColor: .shadowColor).opacity(isHovered ? 0.22 : 0.10),
             radius: isHovered || isSelected ? 10 : 4,
             y: isHovered ? 4 : 2
         )
@@ -239,7 +239,7 @@ struct MediaListRowView: View {
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(PDTheme.onSelectionRingInk)
                 }
             }
 
