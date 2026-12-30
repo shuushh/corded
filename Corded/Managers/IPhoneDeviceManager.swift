@@ -214,12 +214,32 @@ final class IPhoneDeviceManager: NSObject {
 
     /// Performs an atomic `.part` download from an iPhone via ImageCaptureCore.
     /// Never overwrites existing files and explicitly disables delete-after-download.
+    /// Cancels any in-flight or queued iPhone download immediately (e.g. when the user clicks Cancel).
+    func cancelActiveDownloads() {
+        let cancelWork = { [weak self] in
+            guard let self else { return }
+            if let current = self.activeDownload {
+                current.camera.cancelDownload()
+            }
+            self.drainPendingDownloadsOnMain(forDeviceID: nil, error: CocoaError(.userCancelled))
+        }
+        if Thread.isMainThread {
+            cancelWork()
+        } else {
+            DispatchQueue.main.async(execute: cancelWork)
+        }
+    }
+
     func downloadItem(
         _ item: MediaItem,
         to destinationDirectory: URL,
         policy: DuplicateResolutionPolicy,
+        isCancelled: (() -> Bool)? = nil,
         progressHandler: @escaping (Int64, Int64) -> Void
     ) async throws -> (finalURL: URL, skippedAsDuplicate: Bool) {
+        if isCancelled?() == true {
+            throw CocoaError(.userCancelled)
+        }
         guard let camera = camerasByID[item.deviceID] else {
             throw IPhoneTransferError.deviceNotConnected
         }
@@ -508,121 +528,146 @@ final class IPhoneDeviceManager: NSObject {
 
 extension IPhoneDeviceManager: ICDeviceBrowserDelegate {
     func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
-        guard let camera = device as? ICCameraDevice else { return }
-        registerCamera(camera, notifyImmediately: !moreComing)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let camera = device as? ICCameraDevice else { return }
+            self.registerCamera(camera, notifyImmediately: !moreComing)
+        }
     }
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
-        let devID = deviceIdentifier(for: device)
-        camerasByID.removeValue(forKey: devID)
-        cameraFilesByID.removeValue(forKey: devID)
-        mediaByDeviceID.removeValue(forKey: devID)
-        lockedStateByDeviceID.removeValue(forKey: devID)
-        pendingReopenDeviceIDs.remove(devID)
-        catalogReadyDeviceIDs.remove(devID)
-        loadingCatalogDeviceIDs.remove(devID)
-        onCatalogLoadingChanged?(devID, false)
-        failPendingDownloads(forDeviceID: devID, error: IPhoneTransferError.deviceNotConnected)
-        if !moreGoing {
-            notifyDevicesChanged()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let devID = self.deviceIdentifier(for: device)
+            self.camerasByID.removeValue(forKey: devID)
+            self.cameraFilesByID.removeValue(forKey: devID)
+            self.mediaByDeviceID.removeValue(forKey: devID)
+            self.lockedStateByDeviceID.removeValue(forKey: devID)
+            self.pendingReopenDeviceIDs.remove(devID)
+            self.catalogReadyDeviceIDs.remove(devID)
+            self.loadingCatalogDeviceIDs.remove(devID)
+            self.onCatalogLoadingChanged?(devID, false)
+            self.failPendingDownloads(forDeviceID: devID, error: IPhoneTransferError.deviceNotConnected)
+            if !moreGoing {
+                self.notifyDevicesChanged()
+            }
         }
     }
 }
 
 extension IPhoneDeviceManager: ICCameraDeviceDelegate {
     func didRemove(_ device: ICDevice) {
-        let devID = deviceIdentifier(for: device)
-        camerasByID.removeValue(forKey: devID)
-        cameraFilesByID.removeValue(forKey: devID)
-        mediaByDeviceID.removeValue(forKey: devID)
-        lockedStateByDeviceID.removeValue(forKey: devID)
-        pendingReopenDeviceIDs.remove(devID)
-        catalogReadyDeviceIDs.remove(devID)
-        loadingCatalogDeviceIDs.remove(devID)
-        onCatalogLoadingChanged?(devID, false)
-        failPendingDownloads(forDeviceID: devID, error: IPhoneTransferError.deviceNotConnected)
-        notifyDevicesChanged()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let devID = self.deviceIdentifier(for: device)
+            self.camerasByID.removeValue(forKey: devID)
+            self.cameraFilesByID.removeValue(forKey: devID)
+            self.mediaByDeviceID.removeValue(forKey: devID)
+            self.lockedStateByDeviceID.removeValue(forKey: devID)
+            self.pendingReopenDeviceIDs.remove(devID)
+            self.catalogReadyDeviceIDs.remove(devID)
+            self.loadingCatalogDeviceIDs.remove(devID)
+            self.onCatalogLoadingChanged?(devID, false)
+            self.failPendingDownloads(forDeviceID: devID, error: IPhoneTransferError.deviceNotConnected)
+            self.notifyDevicesChanged()
+        }
     }
 
     func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {
-        guard let camera = device as? ICCameraDevice else { return }
-        let devID = deviceIdentifier(for: camera)
-        lockedStateByDeviceID[devID] = camera.isAccessRestrictedAppleDevice
-        if let error {
-            loadingCatalogDeviceIDs.remove(devID)
-            onCatalogLoadingChanged?(devID, false)
-            // Don't show a scary session-error toast when the iPhone is simply passcode-locked
-            // (the dedicated Unlock/Trust pill & empty state already guide the user).
-            if !camera.isAccessRestrictedAppleDevice {
-                onSessionError?("Could not open iPhone USB session: \(error.localizedDescription)")
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let camera = device as? ICCameraDevice else { return }
+            let devID = self.deviceIdentifier(for: camera)
+            self.lockedStateByDeviceID[devID] = camera.isAccessRestrictedAppleDevice
+            if let error {
+                self.loadingCatalogDeviceIDs.remove(devID)
+                self.onCatalogLoadingChanged?(devID, false)
+                // Don't show a scary session-error toast when the iPhone is simply passcode-locked
+                // (the dedicated Unlock/Trust pill & empty state already guide the user).
+                if !camera.isAccessRestrictedAppleDevice {
+                    self.onSessionError?("Could not open iPhone USB session: \(error.localizedDescription)")
+                }
+            } else {
+                self.onSessionError?(nil)
+                if let files = camera.mediaFiles, !files.isEmpty {
+                    self.ingestCameraItems(files, for: camera)
+                }
             }
-        } else {
-            onSessionError?(nil)
-            if let files = camera.mediaFiles, !files.isEmpty {
-                ingestCameraItems(files, for: camera)
-            }
+            self.notifyDevicesChanged()
         }
-        notifyDevicesChanged()
     }
 
     func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
-        let devID = deviceIdentifier(for: device)
-        failPendingDownloads(
-            forDeviceID: devID,
-            error: error.map { IPhoneTransferError.downloadFailed($0.localizedDescription) } ?? IPhoneTransferError.deviceNotConnected
-        )
-        if pendingReopenDeviceIDs.remove(devID) != nil, let camera = camerasByID[devID] {
-            camera.requestOpenSession()
-        } else {
-            loadingCatalogDeviceIDs.remove(devID)
-            onCatalogLoadingChanged?(devID, false)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let devID = self.deviceIdentifier(for: device)
+            self.failPendingDownloads(
+                forDeviceID: devID,
+                error: error.map { IPhoneTransferError.downloadFailed($0.localizedDescription) } ?? IPhoneTransferError.deviceNotConnected
+            )
+            if self.pendingReopenDeviceIDs.remove(devID) != nil, let camera = self.camerasByID[devID] {
+                camera.requestOpenSession()
+            } else {
+                self.loadingCatalogDeviceIDs.remove(devID)
+                self.onCatalogLoadingChanged?(devID, false)
+            }
+            self.notifyDevicesChanged()
         }
-        notifyDevicesChanged()
     }
 
     func deviceDidBecomeReady(_ device: ICDevice) {
-        guard let camera = device as? ICCameraDevice else { return }
-        let devID = deviceIdentifier(for: camera)
-        lockedStateByDeviceID[devID] = camera.isAccessRestrictedAppleDevice
-        if let files = camera.mediaFiles, !files.isEmpty {
-            ingestCameraItems(files, for: camera)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let camera = device as? ICCameraDevice else { return }
+            let devID = self.deviceIdentifier(for: camera)
+            self.lockedStateByDeviceID[devID] = camera.isAccessRestrictedAppleDevice
+            if let files = camera.mediaFiles, !files.isEmpty {
+                self.ingestCameraItems(files, for: camera)
+            }
+            self.notifyDevicesChanged()
         }
-        notifyDevicesChanged()
     }
 
     func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {
-        let devID = deviceIdentifier(for: device)
-        lockedStateByDeviceID[devID] = device.isAccessRestrictedAppleDevice
-        catalogReadyDeviceIDs.insert(devID)
-        loadingCatalogDeviceIDs.remove(devID)
-        if let files = device.mediaFiles {
-            ingestCameraItems(files, for: device)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let devID = self.deviceIdentifier(for: device)
+            self.lockedStateByDeviceID[devID] = device.isAccessRestrictedAppleDevice
+            self.catalogReadyDeviceIDs.insert(devID)
+            self.loadingCatalogDeviceIDs.remove(devID)
+            if let files = device.mediaFiles {
+                self.ingestCameraItems(files, for: device)
+            }
+            self.onCatalogLoadingChanged?(devID, false)
+            self.notifyDevicesChanged()
         }
-        onCatalogLoadingChanged?(devID, false)
-        notifyDevicesChanged()
     }
 
     func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {
-        ingestCameraItems(items, for: camera)
+        DispatchQueue.main.async { [weak self] in
+            self?.ingestCameraItems(items, for: camera)
+        }
     }
 
     func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {
-        let devID = deviceIdentifier(for: camera)
-        guard let files = camera.mediaFiles else { return }
-        cameraFilesByID[devID] = [:]
-        mediaByDeviceID[devID] = []
-        ingestCameraItems(files, for: camera)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let devID = self.deviceIdentifier(for: camera)
+            guard let files = camera.mediaFiles else { return }
+            self.cameraFilesByID[devID] = [:]
+            self.mediaByDeviceID[devID] = []
+            self.ingestCameraItems(files, for: camera)
+        }
     }
 
     func cameraDevice(_ camera: ICCameraDevice, didReceiveThumbnail thumbnail: CGImage?, for item: ICCameraItem, error: (any Error)?) {
-        guard let file = item as? ICCameraFile else { return }
-        let devID = deviceIdentifier(for: camera)
-        guard let entry = cameraFilesByID[devID]?.first(where: { $0.value === file }) else { return }
-        if let cgImage = thumbnail {
-            let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-            onThumbnailReceived?(entry.key, nsImage)
-        } else {
-            onThumbnailFailed?(entry.key)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let file = item as? ICCameraFile else { return }
+            let devID = self.deviceIdentifier(for: camera)
+            guard let entry = self.cameraFilesByID[devID]?.first(where: { $0.value === file }) else { return }
+            if let cgImage = thumbnail {
+                let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                self.onThumbnailReceived?(entry.key, nsImage)
+            } else {
+                self.onThumbnailFailed?(entry.key)
+            }
         }
     }
 
@@ -632,24 +677,30 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
     func cameraDevice(_ camera: ICCameraDevice, didReceivePTPEvent eventData: Data) {}
 
     func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {
-        let devID = deviceIdentifier(for: device)
-        lockedStateByDeviceID[devID] = false
-        onSessionError?(nil)
-        if let camera = device as? ICCameraDevice {
-            if let files = camera.mediaFiles, !files.isEmpty {
-                ingestCameraItems(files, for: camera)
-            } else if catalogReadyDeviceIDs.contains(devID) {
-                // If initial enumeration finished with 0 items while locked, reopen session cleanly now that it's unlocked
-                refreshDevice(id: devID)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let devID = self.deviceIdentifier(for: device)
+            self.lockedStateByDeviceID[devID] = false
+            self.onSessionError?(nil)
+            if let camera = device as? ICCameraDevice {
+                if let files = camera.mediaFiles, !files.isEmpty {
+                    self.ingestCameraItems(files, for: camera)
+                } else if self.catalogReadyDeviceIDs.contains(devID) {
+                    // If initial enumeration finished with 0 items while locked, reopen session cleanly now that it's unlocked
+                    self.refreshDevice(id: devID)
+                }
             }
+            self.notifyDevicesChanged()
         }
-        notifyDevicesChanged()
     }
 
     func cameraDeviceDidEnableAccessRestriction(_ device: ICDevice) {
-        let devID = deviceIdentifier(for: device)
-        lockedStateByDeviceID[devID] = true
-        notifyDevicesChanged()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let devID = self.deviceIdentifier(for: device)
+            self.lockedStateByDeviceID[devID] = true
+            self.notifyDevicesChanged()
+        }
     }
 }
 
@@ -662,16 +713,16 @@ extension IPhoneDeviceManager: ICCameraDeviceDownloadDelegate {
     ) {
         let savedFilename = options[ICDownloadOption.savedFilename.rawValue] as? String
         if Thread.isMainThread {
-            completeDownloadOnMain(error: error, savedFilename: savedFilename)
+            completeDownloadOnMain(file: file, error: error, savedFilename: savedFilename)
         } else {
             DispatchQueue.main.async {
-                self.completeDownloadOnMain(error: error, savedFilename: savedFilename)
+                self.completeDownloadOnMain(file: file, error: error, savedFilename: savedFilename)
             }
         }
     }
 
-    private func completeDownloadOnMain(error: (any Error)?, savedFilename: String?) {
-        guard let current = activeDownload else { return }
+    private func completeDownloadOnMain(file: ICCameraFile, error: (any Error)?, savedFilename: String?) {
+        guard let current = activeDownload, current.file === file else { return }
         activeDownload = nil
         defer { startNextDownloadOnMain() }
 

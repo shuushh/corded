@@ -16,6 +16,7 @@ struct StandaloneIPhoneEntry {
 enum StandaloneIPhoneStatus {
     case disconnected
     case locked
+    case loading
     case ready(count: Int, latestDate: Date?, wasTruncated: Bool, totalOnDevice: Int)
     case empty(iCloudPhotosEnabled: Bool)
     case error(String)
@@ -36,6 +37,7 @@ final class FileProviderIPhoneClient: NSObject {
     private var isBrowsing = false
     private var activeCamera: ICCameraDevice?
     private var activeDeviceID: String?
+    private var pendingReopen = false
     private var isLocked = false
     private var isICloudPhotosEnabled = false
     private var catalogReady = false
@@ -65,6 +67,8 @@ final class FileProviderIPhoneClient: NSObject {
     private var activeDownload: PendingDownload?
     private var queuedDownloads: [PendingDownload] = []
     private var activeDownloadMonitor: DispatchSourceTimer?
+    private let downloadMonitorLock = NSLock()
+    private var downloadMonitorFinished = false
 
     /// Idle teardown & kernel memory-pressure monitor.
     private let lifecycleQueue = DispatchQueue(label: "com.corded.fileprovider.iphone-lifecycle", qos: .utility)
@@ -122,6 +126,9 @@ final class FileProviderIPhoneClient: NSObject {
     }
 
     private func releaseMemoryUnderPressure() {
+        FileProviderEnumerator.clearMemoryCaches()
+        SharedCatalogStore.clearMemoryCache()
+        FileProviderADBClient.shared.clearMemoryCache()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             // If no download is actively streaming, tear down session & release all ICCameraFile refs immediately.
@@ -152,7 +159,7 @@ final class FileProviderIPhoneClient: NSObject {
     /// or when the user disables standalone iPhone Finder browsing.
     func yieldToHostApp() {
         let needsRelease = stateLock.withLock {
-            activeCamera != nil || !entries.isEmpty || catalogReady
+            isBrowsing || activeCamera != nil || !entries.isEmpty || catalogReady || !readyWaiters.isEmpty
         }
         guard needsRelease else { return }
         DispatchQueue.main.async { [weak self] in
@@ -183,14 +190,21 @@ final class FileProviderIPhoneClient: NSObject {
     }
 
     private func closeSessionAndClearCatalogOnMain() {
-        activeDownloadMonitor?.cancel()
-        activeDownloadMonitor = nil
+        pendingReopen = false
+        stopDownloadProgressMonitor()
+        if let cam = activeCamera, activeDownload != nil {
+            cam.cancelDownload()
+        }
         failAllDownloadsOnMain(error: CocoaError(.userCancelled))
 
         if let cam = activeCamera {
             cam.requestCloseSession()
         }
+        if isBrowsing, let b = browser {
+            b.stop()
+        }
         stateLock.withLock {
+            isBrowsing = false
             activeCamera = nil
             activeDeviceID = nil
             isLocked = false
@@ -204,6 +218,17 @@ final class FileProviderIPhoneClient: NSObject {
             totalDeviceCount = 0
             latestItemDate = nil
             signalAllReadyWaitersLocked()
+        }
+    }
+
+    private func signalFinderDomainRefresh() {
+        let domain = NSFileProviderDomain(
+            identifier: NSFileProviderDomainIdentifier(SharedConstants.fileProviderDomainIdentifier),
+            displayName: SharedConstants.fileProviderDomainDisplayName
+        )
+        if let manager = NSFileProviderManager(for: domain) {
+            manager.signalEnumerator(for: .rootContainer) { _ in }
+            manager.signalEnumerator(for: .workingSet) { _ in }
         }
     }
 
@@ -310,7 +335,10 @@ final class FileProviderIPhoneClient: NSObject {
             if catalogReady {
                 return .empty(iCloudPhotosEnabled: isICloudPhotosEnabled)
             }
-            return hasAppleMobileUSBDevice() ? .empty(iCloudPhotosEnabled: isICloudPhotosEnabled) : .disconnected
+            if activeCamera != nil {
+                return .loading
+            }
+            return hasAppleMobileUSBDevice() ? .loading : .disconnected
         }
     }
 
@@ -329,8 +357,8 @@ final class FileProviderIPhoneClient: NSObject {
             b.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: maskRaw) ?? .camera
             browser = b
         }
-        if !isBrowsing, let b = browser {
-            isBrowsing = true
+        if !stateLock.withLock({ isBrowsing }), let b = browser {
+            stateLock.withLock { isBrowsing = true }
             b.start()
         }
         // Adopt any already-known Apple camera in `browser.devices`
@@ -343,7 +371,7 @@ final class FileProviderIPhoneClient: NSObject {
             }
         } else if let cam = activeCamera, !cam.hasOpenSession {
             cam.requestOpenSession()
-        } else if let cam = activeCamera, catalogReady {
+        } else if let cam = activeCamera, stateLock.withLock({ catalogReady }) {
             stateLock.withLock {
                 if cam.isAccessRestrictedAppleDevice {
                     isLocked = true
@@ -354,6 +382,9 @@ final class FileProviderIPhoneClient: NSObject {
     }
 
     private func adoptCameraOnMain(_ camera: ICCameraDevice) {
+        if let prior = activeCamera, prior !== camera {
+            prior.requestCloseSession()
+        }
         let devID = Self.deviceIdentifier(for: camera)
         camera.delegate = self
         stateLock.withLock {
@@ -361,8 +392,16 @@ final class FileProviderIPhoneClient: NSObject {
             activeDeviceID = devID
             isLocked = camera.isAccessRestrictedAppleDevice
             isICloudPhotosEnabled = camera.iCloudPhotosEnabled
+            catalogReady = false
             lastSessionError = nil
+            entries.removeAll(keepingCapacity: false)
+            entriesBySafeName.removeAll(keepingCapacity: false)
+            filesBySafeName.removeAll(keepingCapacity: false)
+            wasTruncated = false
+            totalDeviceCount = 0
+            latestItemDate = nil
         }
+        bumpIdleTeardownTimer()
 
         if camera.hasOpenSession {
             if let files = camera.mediaFiles, !files.isEmpty {
@@ -387,44 +426,74 @@ final class FileProviderIPhoneClient: NSObject {
     private func rebuildBoundedCatalog(from items: [ICCameraItem]) {
         let maxCap = SharedConstants.FinderCachePolicy.maxStandaloneIPhoneItems
 
-        var candidates: [(entry: StandaloneIPhoneEntry, file: ICCameraFile)] = []
-        candidates.reserveCapacity(min(items.count, maxCap + 256))
-        var seenSafeNames = Set<String>()
+        // Release previous catalog references first to reduce peak RAM on 50K+ libraries
+        stateLock.withLock {
+            entries.removeAll(keepingCapacity: false)
+            entriesBySafeName.removeAll(keepingCapacity: false)
+            filesBySafeName.removeAll(keepingCapacity: false)
+        }
+
+        // Collect lightweight metadata + ICCameraFile references, then sort newest-first BEFORE
+        // deduplicating so iOS 9,999-counter wraparound (e.g., 100APPLE/IMG_0001 vs 150APPLE/IMG_0001)
+        // always keeps the newest photo instead of silently dropping it.
+        var rawCandidates: [(rawName: String, safeName: String, kind: SharedMediaKind, fileSize: Int64, date: Date, file: ICCameraFile)] = []
+        rawCandidates.reserveCapacity(items.count)
 
         for item in items {
             guard let file = item as? ICCameraFile else { continue }
             let rawName = file.name ?? "IMG_\(file.hash).JPG"
             guard let kind = Self.classifyICFile(file, filename: rawName) else { continue }
             let safeName = SafeFileTransfer.sanitizeFilename(rawName)
-            guard seenSafeNames.insert(safeName).inserted else { continue }
-
-            let entry = StandaloneIPhoneEntry(
-                rawFilename: rawName,
-                safeFilename: safeName,
+            rawCandidates.append((
+                rawName: rawName,
+                safeName: safeName,
                 kind: kind,
                 fileSize: Int64(file.fileSize),
-                creationDate: file.creationDate ?? Date()
-            )
-            candidates.append((entry, file))
+                date: file.creationDate ?? Date.distantPast,
+                file: file
+            ))
         }
 
-        let totalFound = candidates.count
-        candidates.sort { $0.entry.creationDate > $1.entry.creationDate }
+        rawCandidates.sort { $0.date > $1.date }
 
+        let totalFound = rawCandidates.count
         let truncated = totalFound > maxCap
-        let keptSlice = truncated ? candidates.prefix(maxCap) : candidates[...]
 
         var newEntries: [StandaloneIPhoneEntry] = []
         var newByName: [String: StandaloneIPhoneEntry] = [:]
         var newFiles: [String: ICCameraFile] = [:]
-        newEntries.reserveCapacity(keptSlice.count)
-        newByName.reserveCapacity(keptSlice.count)
-        newFiles.reserveCapacity(keptSlice.count)
+        let capCount = min(totalFound, maxCap)
+        newEntries.reserveCapacity(capCount)
+        newByName.reserveCapacity(capCount)
+        newFiles.reserveCapacity(capCount)
 
-        for pair in keptSlice {
-            newEntries.append(pair.entry)
-            newByName[pair.entry.safeFilename] = pair.entry
-            newFiles[pair.entry.safeFilename] = pair.file
+        var seenNames = Set<String>()
+        seenNames.reserveCapacity(capCount)
+
+        for cand in rawCandidates {
+            if newEntries.count >= maxCap { break }
+            var finalSafeName = cand.safeName
+            if !seenNames.insert(finalSafeName).inserted {
+                let ns = cand.safeName as NSString
+                let stem = ns.deletingPathExtension
+                let ext = ns.pathExtension
+                var suffix = 2
+                repeat {
+                    finalSafeName = ext.isEmpty ? "\(stem)_\(suffix)" : "\(stem)_\(suffix).\(ext)"
+                    suffix += 1
+                } while !seenNames.insert(finalSafeName).inserted
+            }
+
+            let entry = StandaloneIPhoneEntry(
+                rawFilename: cand.rawName,
+                safeFilename: finalSafeName,
+                kind: cand.kind,
+                fileSize: cand.fileSize,
+                creationDate: cand.date
+            )
+            newEntries.append(entry)
+            newByName[finalSafeName] = entry
+            newFiles[finalSafeName] = cand.file
         }
 
         let newestDate = newEntries.first?.creationDate
@@ -510,6 +579,8 @@ final class FileProviderIPhoneClient: NSObject {
             try? FileManager.default.removeItem(at: removed.stagingDir)
             removed.progress.cancellationHandler = nil
             removed.completion(.failure(CocoaError(.userCancelled)))
+        } else if let current = activeDownload, current.stagingDir == stagingDir {
+            current.camera.cancelDownload()
         }
     }
 
@@ -553,17 +624,31 @@ final class FileProviderIPhoneClient: NSObject {
         }
     }
 
-    private func startDownloadProgressMonitor(stagingDir: URL, progress: Progress, expectedSize: Int64) {
+    private func stopDownloadProgressMonitor() {
+        downloadMonitorLock.withLock { downloadMonitorFinished = true }
         activeDownloadMonitor?.cancel()
+        activeDownloadMonitor = nil
+    }
+
+    private func startDownloadProgressMonitor(stagingDir: URL, progress: Progress, expectedSize: Int64) {
+        stopDownloadProgressMonitor()
+        downloadMonitorLock.withLock { downloadMonitorFinished = false }
         let timer = DispatchSource.makeTimerSource(queue: lifecycleQueue)
         timer.schedule(deadline: .now() + 0.12, repeating: 0.15)
-        timer.setEventHandler {
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let isDone = self.downloadMonitorLock.withLock { self.downloadMonitorFinished }
+            guard !isDone else { return }
             if let contents = try? FileManager.default.contentsOfDirectory(
                 at: stagingDir,
                 includingPropertiesForKeys: [.fileSizeKey]
             ), let first = contents.first,
                let size = try? first.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                progress.completedUnitCount = min(Int64(size), expectedSize)
+                self.downloadMonitorLock.withLock {
+                    if !self.downloadMonitorFinished {
+                        progress.completedUnitCount = min(Int64(size), expectedSize)
+                    }
+                }
             }
         }
         timer.resume()
@@ -571,7 +656,7 @@ final class FileProviderIPhoneClient: NSObject {
     }
 
     private func failAllDownloadsOnMain(error: Error) {
-        activeDownloadMonitor?.cancel()
+        stopDownloadProgressMonitor()
         activeDownloadMonitor = nil
         if let current = activeDownload {
             activeDownload = nil
@@ -628,72 +713,108 @@ final class FileProviderIPhoneClient: NSObject {
 
 extension FileProviderIPhoneClient: ICDeviceBrowserDelegate {
     func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
-        guard let camera = device as? ICCameraDevice, Self.isAppleMobileCamera(camera) else { return }
-        guard !SharedConstants.isHostAppActiveMarkerPresent else { return }
-        adoptCameraOnMain(camera)
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let camera = device as? ICCameraDevice,
+                  Self.isAppleMobileCamera(camera) else { return }
+            guard !SharedConstants.isHostAppActiveMarkerPresent,
+                  FinderSettingsStore.load().standaloneIPhoneFinderEnabled else { return }
+            self.adoptCameraOnMain(camera)
+        }
     }
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
-        guard let cam = activeCamera, cam === device else { return }
-        closeSessionAndClearCatalogOnMain()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let cam = self.activeCamera, cam === device else { return }
+            self.closeSessionAndClearCatalogOnMain()
+            self.signalFinderDomainRefresh()
+        }
     }
 }
 
 extension FileProviderIPhoneClient: ICCameraDeviceDelegate {
     func didRemove(_ device: ICDevice) {
-        guard let cam = activeCamera, cam === device else { return }
-        closeSessionAndClearCatalogOnMain()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let cam = self.activeCamera, cam === device else { return }
+            self.closeSessionAndClearCatalogOnMain()
+            self.signalFinderDomainRefresh()
+        }
     }
 
     func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {
-        guard let camera = device as? ICCameraDevice, activeCamera === camera else { return }
-        stateLock.withLock {
-            isLocked = camera.isAccessRestrictedAppleDevice
-            isICloudPhotosEnabled = camera.iCloudPhotosEnabled
-            if let error {
-                if !camera.isAccessRestrictedAppleDevice {
-                    lastSessionError = error.localizedDescription
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let camera = device as? ICCameraDevice,
+                  self.activeCamera === camera else { return }
+            self.stateLock.withLock {
+                self.isLocked = camera.isAccessRestrictedAppleDevice
+                self.isICloudPhotosEnabled = camera.iCloudPhotosEnabled
+                if let error {
+                    if !camera.isAccessRestrictedAppleDevice {
+                        self.lastSessionError = error.localizedDescription
+                    }
+                    self.signalAllReadyWaitersLocked()
+                } else {
+                    self.lastSessionError = nil
+                    if camera.isAccessRestrictedAppleDevice {
+                        self.signalAllReadyWaitersLocked()
+                    }
                 }
-                signalAllReadyWaitersLocked()
-            } else if camera.isAccessRestrictedAppleDevice {
-                signalAllReadyWaitersLocked()
             }
         }
     }
 
     func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
-        guard let camera = device as? ICCameraDevice, activeCamera === camera else { return }
-        failAllDownloadsOnMain(error: error ?? NSFileProviderError(.serverUnreachable))
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let camera = device as? ICCameraDevice,
+                  self.activeCamera === camera else { return }
+            self.failAllDownloadsOnMain(error: error ?? NSFileProviderError(.serverUnreachable))
+            if self.pendingReopen {
+                self.pendingReopen = false
+                camera.requestOpenSession()
+            }
+        }
     }
 
     func deviceDidBecomeReady(_ device: ICDevice) {
-        guard let camera = device as? ICCameraDevice, activeCamera === camera else { return }
-        stateLock.withLock {
-            isLocked = camera.isAccessRestrictedAppleDevice
-            isICloudPhotosEnabled = camera.iCloudPhotosEnabled
-            if camera.isAccessRestrictedAppleDevice {
-                signalAllReadyWaitersLocked()
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let camera = device as? ICCameraDevice,
+                  self.activeCamera === camera else { return }
+            self.stateLock.withLock {
+                self.isLocked = camera.isAccessRestrictedAppleDevice
+                self.isICloudPhotosEnabled = camera.iCloudPhotosEnabled
+                if camera.isAccessRestrictedAppleDevice {
+                    self.signalAllReadyWaitersLocked()
+                }
             }
         }
     }
 
     func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {
-        guard activeCamera === device else { return }
-        if let files = device.mediaFiles {
-            rebuildBoundedCatalog(from: files)
-        }
-        stateLock.withLock {
-            isLocked = device.isAccessRestrictedAppleDevice
-            isICloudPhotosEnabled = device.iCloudPhotosEnabled
-            catalogReady = true
-            signalAllReadyWaitersLocked()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.activeCamera === device else { return }
+            if let files = device.mediaFiles {
+                self.rebuildBoundedCatalog(from: files)
+            }
+            self.stateLock.withLock {
+                self.isLocked = device.isAccessRestrictedAppleDevice
+                self.isICloudPhotosEnabled = device.iCloudPhotosEnabled
+                self.lastSessionError = nil
+                self.catalogReady = true
+                self.signalAllReadyWaitersLocked()
+            }
+            self.signalFinderDomainRefresh()
         }
     }
 
     func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {}
     func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {
-        guard activeCamera === camera, let files = camera.mediaFiles else { return }
-        rebuildBoundedCatalog(from: files)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.activeCamera === camera, let files = camera.mediaFiles else { return }
+            self.rebuildBoundedCatalog(from: files)
+        }
     }
     func cameraDevice(_ camera: ICCameraDevice, didReceiveThumbnail thumbnail: CGImage?, for item: ICCameraItem, error: (any Error)?) {}
     func cameraDevice(_ camera: ICCameraDevice, didReceiveMetadata metadata: [AnyHashable: Any]?, for item: ICCameraItem, error: (any Error)?) {}
@@ -702,24 +823,47 @@ extension FileProviderIPhoneClient: ICCameraDeviceDelegate {
     func cameraDevice(_ camera: ICCameraDevice, didReceivePTPEvent eventData: Data) {}
 
     func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {
-        guard let camera = device as? ICCameraDevice, activeCamera === camera else { return }
-        stateLock.withLock {
-            isLocked = false
-        }
-        if let files = camera.mediaFiles, !files.isEmpty {
-            rebuildBoundedCatalog(from: files)
-            stateLock.withLock {
-                catalogReady = true
-                signalAllReadyWaitersLocked()
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let camera = device as? ICCameraDevice,
+                  self.activeCamera === camera else { return }
+            self.stateLock.withLock {
+                self.isLocked = false
+                self.lastSessionError = nil
             }
+            if let files = camera.mediaFiles, !files.isEmpty {
+                self.rebuildBoundedCatalog(from: files)
+                self.stateLock.withLock {
+                    self.catalogReady = true
+                    self.signalAllReadyWaitersLocked()
+                }
+            } else {
+                // Initial enumeration finished with 0 items while locked — close & reopen session
+                // cleanly so ImageCaptureCore populates the newly unlocked media catalog.
+                self.stateLock.withLock {
+                    self.catalogReady = false
+                }
+                if camera.hasOpenSession {
+                    self.pendingReopen = true
+                    camera.requestCloseSession()
+                } else {
+                    camera.requestOpenSession()
+                }
+            }
+            self.signalFinderDomainRefresh()
         }
     }
 
     func cameraDeviceDidEnableAccessRestriction(_ device: ICDevice) {
-        guard let camera = device as? ICCameraDevice, activeCamera === camera else { return }
-        stateLock.withLock {
-            isLocked = true
-            signalAllReadyWaitersLocked()
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let camera = device as? ICCameraDevice,
+                  self.activeCamera === camera else { return }
+            self.stateLock.withLock {
+                self.isLocked = true
+                self.signalAllReadyWaitersLocked()
+            }
+            self.signalFinderDomainRefresh()
         }
     }
 }
@@ -733,18 +877,17 @@ extension FileProviderIPhoneClient: ICCameraDeviceDownloadDelegate {
     ) {
         let savedFilename = options[ICDownloadOption.savedFilename.rawValue] as? String
         if Thread.isMainThread {
-            completeDownloadOnMain(error: error, savedFilename: savedFilename)
+            completeDownloadOnMain(file: file, error: error, savedFilename: savedFilename)
         } else {
             DispatchQueue.main.async {
-                self.completeDownloadOnMain(error: error, savedFilename: savedFilename)
+                self.completeDownloadOnMain(file: file, error: error, savedFilename: savedFilename)
             }
         }
     }
 
-    private func completeDownloadOnMain(error: (any Error)?, savedFilename: String?) {
-        activeDownloadMonitor?.cancel()
-        activeDownloadMonitor = nil
-        guard let current = activeDownload else { return }
+    private func completeDownloadOnMain(file: ICCameraFile, error: (any Error)?, savedFilename: String?) {
+        guard let current = activeDownload, current.file === file else { return }
+        stopDownloadProgressMonitor()
         activeDownload = nil
         defer {
             bumpIdleTeardownTimer()
@@ -789,7 +932,7 @@ extension FileProviderIPhoneClient: ICCameraDeviceDownloadDelegate {
         }
 
         let finalURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(UUID().uuidString)_\(current.safeFilename)", isDirectory: false)
+            .appendingPathComponent("corded_fp_ic_\(UUID().uuidString)_\(current.safeFilename)", isDirectory: false)
         do {
             try FileManager.default.moveItem(at: sourceURL, to: finalURL)
             try? FileManager.default.removeItem(at: current.stagingDir)

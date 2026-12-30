@@ -22,6 +22,53 @@ static LIBMTP_mtpdevice_t *g_active_device = NULL;
 static uint32_t g_active_bus = 0;
 static uint8_t g_active_devnum = 0;
 
+typedef struct {
+    uint32_t bus;
+    uint8_t devnum;
+    uint16_t vid;
+    uint16_t pid;
+    bool seen_this_scan;
+} NonMTPUSBEntry;
+
+#define MAX_NON_MTP_CACHE 32
+static NonMTPUSBEntry g_non_mtp_cache[MAX_NON_MTP_CACHE];
+static int g_non_mtp_cache_count = 0;
+
+static bool is_cached_non_mtp_locked(uint32_t bus, uint8_t devnum, uint16_t vid, uint16_t pid) {
+    for (int i = 0; i < g_non_mtp_cache_count; i++) {
+        if (g_non_mtp_cache[i].bus == bus &&
+            g_non_mtp_cache[i].devnum == devnum &&
+            g_non_mtp_cache[i].vid == vid &&
+            g_non_mtp_cache[i].pid == pid) {
+            g_non_mtp_cache[i].seen_this_scan = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void record_non_mtp_locked(uint32_t bus, uint8_t devnum, uint16_t vid, uint16_t pid) {
+    if (is_cached_non_mtp_locked(bus, devnum, vid, pid)) return;
+    if (g_non_mtp_cache_count < MAX_NON_MTP_CACHE) {
+        NonMTPUSBEntry *e = &g_non_mtp_cache[g_non_mtp_cache_count++];
+        e->bus = bus;
+        e->devnum = devnum;
+        e->vid = vid;
+        e->pid = pid;
+        e->seen_this_scan = true;
+    }
+}
+
+static void prune_non_mtp_cache_locked(void) {
+    int write_idx = 0;
+    for (int i = 0; i < g_non_mtp_cache_count; i++) {
+        if (g_non_mtp_cache[i].seen_this_scan) {
+            g_non_mtp_cache[write_idx++] = g_non_mtp_cache[i];
+        }
+    }
+    g_non_mtp_cache_count = write_idx;
+}
+
 static void mtp_init_impl(void) {
     LIBMTP_Set_Debug(LIBMTP_DEBUG_NONE);
     LIBMTP_Init();
@@ -219,6 +266,10 @@ static int detect_non_apple_raw_devices_locked(LIBMTP_raw_device_t **out_raw, in
     int num_supported = 0;
     (void)LIBMTP_Get_Supported_Devices_List(&supported, &num_supported);
 
+    for (int c = 0; c < g_non_mtp_cache_count; c++) {
+        g_non_mtp_cache[c].seen_this_scan = false;
+    }
+
     LIBMTP_raw_device_t *found = NULL;
     int found_count = 0;
     int found_cap = 0;
@@ -256,8 +307,15 @@ static int detect_non_apple_raw_devices_locked(LIBMTP_raw_device_t **out_raw, in
         bool is_active = (g_active_device != NULL && g_active_bus == bus && g_active_devnum == devnum);
         bool is_mtp = is_active || (known != NULL);
         if (!is_mtp) {
+            // Skip unknown non-Apple peripherals already confirmed non-MTP on this plug-in
+            if (is_cached_non_mtp_locked(bus, devnum, desc.idVendor, desc.idProduct)) {
+                continue;
+            }
             // Probe ONLY this specific non-Apple candidate (bus, devnum)
             is_mtp = (LIBMTP_Check_Specific_Device((int)bus, (int)devnum) != 0);
+            if (!is_mtp) {
+                record_non_mtp_locked(bus, devnum, desc.idVendor, desc.idProduct);
+            }
         }
 
         if (!is_mtp) {
@@ -285,6 +343,7 @@ static int detect_non_apple_raw_devices_locked(LIBMTP_raw_device_t **out_raw, in
         entry->devnum = devnum;
     }
 
+    prune_non_mtp_cache_locked();
     libusb_free_device_list(list, 1);
 
     *out_raw = found;

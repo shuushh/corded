@@ -16,23 +16,21 @@ struct MediaGridItemView: View {
 
     var body: some View {
         ZStack {
-            // Edge-to-edge media canvas
-            GeometryReader { geo in
-                if let thumbnail {
-                    Image(nsImage: thumbnail)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                } else if item.kind == .video {
-                    cinemaVideoPlaceholder
-                        .frame(width: geo.size.width, height: geo.size.height)
-                } else {
-                    minimalPhotoPlaceholder
-                        .frame(width: geo.size.width, height: geo.size.height)
+            // Edge-to-edge media canvas (no per-cell GeometryReader overhead on 50K+ grids)
+            Color.clear
+                .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                .overlay {
+                    if let thumbnail {
+                        Image(nsImage: thumbnail)
+                            .resizable()
+                            .scaledToFill()
+                    } else if item.kind == .video {
+                        cinemaVideoPlaceholder
+                    } else {
+                        minimalPhotoPlaceholder
+                    }
                 }
-            }
-            .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                .clipped()
 
             // Subtle bottom vignette for crisp badge legibility over bright photos
             LinearGradient(

@@ -8,9 +8,7 @@ struct FloatingActionPillView: View {
     @Environment(\.colorScheme) private var scheme
 
     private var visibleSelectedCount: Int {
-        coordinator.filteredMediaItems.reduce(0) { count, item in
-            count + (coordinator.selectedItemIDs.contains(item.id) ? 1 : 0)
-        }
+        coordinator.visibleSelectedCount
     }
 
     var body: some View {

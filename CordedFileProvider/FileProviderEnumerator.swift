@@ -13,6 +13,23 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     private static var anchorIDCache: [String: Set<String>] = [:]
     private static var anchorOrder: [String] = []
     private static let maxCachedAnchors = 64
+    private static var cachedKnownRootIDs: Set<String>?
+    private static let maxKnownRootIDs = 256
+
+    private struct CachedRootSummary {
+        let timestamp: Date
+        let versionTag: String
+        let activeNoteKinds: Set<CordedStatusNoteKind>
+    }
+    private static var cachedRootSummary: CachedRootSummary?
+
+    static func clearMemoryCaches() {
+        anchorCacheLock.withLock {
+            anchorIDCache.removeAll(keepingCapacity: false)
+            anchorOrder.removeAll(keepingCapacity: false)
+            cachedRootSummary = nil
+        }
+    }
 
     /// Seeded list of common Android/iPhone root folder IDs + status notes so even folders created
     /// in an earlier extension process are always explicitly deleted on device switch.
@@ -32,21 +49,40 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     }
 
     private static func loadKnownRootIDs() -> Set<String> {
-        var ids = seededRootItemIDs
-        if let url = knownRootIDsFileURL,
-           let data = try? Data(contentsOf: url),
-           let saved = try? JSONDecoder().decode([String].self, from: data) {
-            ids.formUnion(saved)
+        anchorCacheLock.withLock {
+            if let cached = cachedKnownRootIDs {
+                return cached
+            }
+            var ids = seededRootItemIDs
+            if let url = knownRootIDsFileURL,
+               let data = try? Data(contentsOf: url),
+               let saved = try? JSONDecoder().decode([String].self, from: data) {
+                ids.formUnion(saved)
+            }
+            cachedKnownRootIDs = ids
+            return ids
         }
-        return ids
     }
 
     private static func recordKnownRootIDs(_ newIDs: Set<String>) {
         guard !newIDs.isEmpty else { return }
         anchorCacheLock.withLock {
-            var merged = loadKnownRootIDs()
+            var merged = cachedKnownRootIDs ?? {
+                var ids = seededRootItemIDs
+                if let url = knownRootIDsFileURL,
+                   let data = try? Data(contentsOf: url),
+                   let saved = try? JSONDecoder().decode([String].self, from: data) {
+                    ids.formUnion(saved)
+                }
+                return ids
+            }()
             let beforeCount = merged.count
             merged.formUnion(newIDs)
+            if merged.count > maxKnownRootIDs {
+                // Keep seeded + newest live IDs so the persisted set never grows unboundedly
+                merged = seededRootItemIDs.union(newIDs)
+            }
+            cachedKnownRootIDs = merged
             guard merged.count != beforeCount, let url = knownRootIDsFileURL else { return }
             if let data = try? JSONEncoder().encode(Array(merged).sorted()) {
                 try? data.write(to: url, options: .atomic)
@@ -54,19 +90,45 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         }
     }
 
-    static func rootContainerVersionTag(using client: FileProviderADBClient = .shared) -> String {
+    private static func currentRootSummary() -> CachedRootSummary {
+        let now = Date()
+        if let hit = anchorCacheLock.withLock({ () -> CachedRootSummary? in
+            guard let summary = cachedRootSummary, now.timeIntervalSince(summary.timestamp) < 1.5 else {
+                return nil
+            }
+            return summary
+        }) {
+            return hit
+        }
+
         let enumerator = FileProviderEnumerator(enumeratedItemIdentifier: .rootContainer)
         let items = enumerator.currentRootItems()
         let devTag = enumerator.currentDeviceTag()
         var hasher = SHA256()
+        var activeKinds = Set<CordedStatusNoteKind>()
         for item in items.sorted(by: { $0.itemIdentifier.rawValue < $1.itemIdentifier.rawValue }) {
             hasher.update(data: Data(item.itemIdentifier.rawValue.utf8))
             hasher.update(data: Data([0x1F]))
             hasher.update(data: item.itemVersion.contentVersion)
             hasher.update(data: Data([0x0A]))
+            if case .statusNote(let kind) = CordedItemID(providerIdentifier: item.itemIdentifier) {
+                activeKinds.insert(kind)
+            }
         }
         let digest = hasher.finalize().prefix(6).map { String(format: "%02x", $0) }.joined()
-        return "root-v8-\(devTag)-\(digest)-n\(items.count)"
+        let summary = CachedRootSummary(
+            timestamp: now,
+            versionTag: "root-v8-\(devTag)-\(digest)-n\(items.count)",
+            activeNoteKinds: activeKinds
+        )
+        anchorCacheLock.withLock {
+            cachedRootSummary = summary
+        }
+        return summary
+    }
+
+    static func rootContainerVersionTag(using client: FileProviderADBClient = .shared) -> String {
+        currentRootSummary().versionTag
     }
 
     init(enumeratedItemIdentifier: NSFileProviderItemIdentifier) {
@@ -80,7 +142,10 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                observer.finishEnumeratingWithError(CocoaError(.userCancelled))
+                return
+            }
 
             do {
                 let allItems = try self.resolveItemsForCurrentContainer()
@@ -105,7 +170,10 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                observer.finishEnumeratingWithError(CocoaError(.userCancelled))
+                return
+            }
             let prevRaw = String(data: anchor.rawValue, encoding: .utf8) ?? ""
             let currItems: [FileProviderItem]
             let currDevTag: String
@@ -133,7 +201,17 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             // created by an earlier extension process — explicit `didDeleteItems` guarantees immediate removal.
             var staleRootDeletes: [NSFileProviderItemIdentifier] = []
             if isRootOrWorkingSet {
-                let liveRootIDs = Set(self.currentRootItems().map { $0.itemIdentifier.rawValue })
+                // Reuse already-resolved root items instead of re-probing ADB/iPhone a second time
+                let liveRootIDs: Set<String>
+                if self.enumeratedItemIdentifier == .rootContainer {
+                    liveRootIDs = currIDs
+                } else {
+                    liveRootIDs = Set(
+                        currItems
+                            .filter { $0.parentItemIdentifier == .rootContainer }
+                            .map { $0.itemIdentifier.rawValue }
+                    )
+                }
                 Self.recordKnownRootIDs(liveRootIDs)
                 let allKnownRootIDs = Self.loadKnownRootIDs()
                 staleRootDeletes = allKnownRootIDs
@@ -159,30 +237,18 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 return
             }
 
-            // For `.workingSet`, if we have stale root items to delete and the new working set is too
-            // large to send in a single batch (>500 items, e.g. a 17,000-photo iPhone), deliver the
-            // deletions first with an intermediate anchor (`moreComing: true`), then expire on the next
-            // call so `fileproviderd` paginates all new items cleanly via `enumerateItems`.
-            let isPostClearAnchor = prevRaw.hasPrefix("v8|cleared|\(currDevTag)|")
-            if self.enumeratedItemIdentifier == .workingSet,
-               !isPostClearAnchor,
-               !staleRootDeletes.isEmpty,
-               currItems.count > Self.pageSize {
-                observer.didDeleteItems(withIdentifiers: Array(Set(staleRootDeletes)))
-                let clearedAnchor = NSFileProviderSyncAnchor(Data("v8|cleared|\(currDevTag)|\(UUID().uuidString.prefix(8))".utf8))
-                observer.finishEnumeratingChanges(upTo: clearedAnchor, moreComing: true)
-                return
-            }
-
-            // Whenever the connected device/mode changes (or anchor isn't cached / delta is huge),
-            // expire the sync anchor so `fileproviderd` performs a clean paginated re-enumeration.
             let prevDevTag = Self.extractDeviceTag(fromAnchor: prevRaw)
-            if self.enumeratedItemIdentifier == .workingSet && currItems.count <= Self.pageSize {
-                // Small working set (e.g., empty iPhone, disconnected, or standalone ADB): deliver exact
-                // root deletions + live items directly without requiring a separate re-enumeration roundtrip.
+            let prevCachedIDs = Self.cachedIDs(forAnchor: prevRaw)
+            let canDeliverDirectWorkingSetDelta =
+                self.enumeratedItemIdentifier == .workingSet &&
+                prevDevTag == currDevTag &&
+                prevCachedIDs != nil &&
+                currItems.count <= Self.pageSize
+
+            if canDeliverDirectWorkingSetDelta {
                 var deleted = staleRootDeletes
-                if let prevIDs = Self.cachedIDs(forAnchor: prevRaw) {
-                    deleted.append(contentsOf: prevIDs.subtracting(currIDs).map { NSFileProviderItemIdentifier($0) })
+                if let prevCachedIDs {
+                    deleted.append(contentsOf: prevCachedIDs.subtracting(currIDs).map { NSFileProviderItemIdentifier($0) })
                 }
                 let uniqueDeleted = Array(Set(deleted))
                 if !uniqueDeleted.isEmpty {
@@ -195,9 +261,23 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 return
             }
 
+            // For `.workingSet`, whenever the device/mode changed, the anchor cache was cleared (e.g.
+            // after an extension restart), or the working set is large (>500 items), deliver explicit
+            // stale root deletions first with `moreComing: true`, then expire on the next call so
+            // `fileproviderd` cleanly re-enumerates without leaving nested ghost folders behind.
+            let isPostClearAnchor = prevRaw.hasPrefix("v8|cleared|\(currDevTag)|")
+            if self.enumeratedItemIdentifier == .workingSet,
+               !isPostClearAnchor,
+               !staleRootDeletes.isEmpty {
+                observer.didDeleteItems(withIdentifiers: Array(Set(staleRootDeletes)))
+                let clearedAnchor = NSFileProviderSyncAnchor(Data("v8|cleared|\(currDevTag)|\(UUID().uuidString.prefix(8))".utf8))
+                observer.finishEnumeratingChanges(upTo: clearedAnchor, moreComing: true)
+                return
+            }
+
             guard let prevDevTag,
                   prevDevTag == currDevTag,
-                  let prevIDs = Self.cachedIDs(forAnchor: prevRaw),
+                  let prevIDs = prevCachedIDs,
                   currItems.count <= Self.pageSize else {
                 observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                 return
@@ -318,16 +398,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         using client: FileProviderADBClient = .shared,
         iphoneClient: FileProviderIPhoneClient = .shared
     ) -> Set<CordedStatusNoteKind> {
-        let enumerator = FileProviderEnumerator(enumeratedItemIdentifier: .rootContainer)
-        let rootItems = enumerator.currentRootItems()
-        var kinds = Set<CordedStatusNoteKind>()
-        for item in rootItems {
-            if let parsed = CordedItemID(providerIdentifier: item.itemIdentifier),
-               case let .statusNote(kind) = parsed {
-                kinds.insert(kind)
-            }
-        }
-        return kinds
+        currentRootSummary().activeNoteKinds
     }
 
     private func currentRootItems() -> [FileProviderItem] {
@@ -389,6 +460,8 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     }
                 case .locked:
                     items.append(FileProviderItem(statusNote: .iPhoneLocked))
+                case .loading:
+                    items.append(FileProviderItem(statusNote: .iPhoneLoading))
                 case .empty, .error:
                     if items.isEmpty {
                         items.append(FileProviderItem(statusNote: .iPhoneLocked))
@@ -485,7 +558,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             case .ready:
                 let entries = iphoneClient.cachedEntries()
                 return Self.deduplicateByID(entries.map { FileProviderItem(standaloneIPhoneEntry: $0) })
-            case .locked, .empty, .error, .disconnected:
+            case .locked, .loading, .empty, .error, .disconnected:
                 throw NSFileProviderError(.serverUnreachable)
             }
         }
@@ -574,7 +647,10 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         let containerTag = Self.shortHash(enumeratedItemIdentifier.rawValue)
         let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         let anchorString = "v8|\(containerTag)|\(deviceTag)|\(digestHex)|n=\(sorted.count)"
-        Self.cacheIDs(ids, forAnchor: anchorString)
+        // Only cache ID sets for small containers (<= pageSize) so 25K-50K libraries never bloat `.appex` RAM
+        if sorted.count <= Self.pageSize {
+            Self.cacheIDs(ids, forAnchor: anchorString)
+        }
         return NSFileProviderSyncAnchor(Data(anchorString.utf8))
     }
 

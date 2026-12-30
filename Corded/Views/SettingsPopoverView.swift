@@ -63,7 +63,9 @@ struct SettingsPopoverView: View {
     }
 
     private var canShowADBSetupGuide: Bool {
-        !coordinator.adbState.isAuthorized
+        coordinator.useFasterADBMode &&
+        !coordinator.adbState.isAuthorized &&
+        coordinator.selectedDevice?.kind != .iPhone
     }
 
     var body: some View {
@@ -105,16 +107,16 @@ struct SettingsPopoverView: View {
         VStack(alignment: .leading, spacing: 14) {
             // Appearance
             VStack(alignment: .leading, spacing: 7) {
-                Text("Appearance")
-                    .font(.subheadline.weight(.medium))
-
-                Picker("Appearance", selection: appearanceBinding) {
-                    Text("Light").tag(AppearanceMode.light)
-                    Text("System").tag(AppearanceMode.system)
-                    Text("Dark").tag(AppearanceMode.dark)
+                HStack {
+                    Text("Appearance")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text((AppearanceMode(rawValue: appearanceModeRaw) ?? .system).label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+
+                AppearanceToggleButton(mode: appearanceBinding)
             }
 
             Divider()

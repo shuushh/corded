@@ -183,7 +183,6 @@ struct HeroDeviceStripView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: maxNameWidth, alignment: .leading)
-                    .fixedSize(horizontal: true, vertical: true)
                 if showChevron {
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 9, weight: .bold))

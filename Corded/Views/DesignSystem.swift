@@ -159,7 +159,17 @@ final class SystemAppearanceObserver: ObservableObject {
     }
 
     private static func readSystemIsDark() -> Bool {
-        UserDefaults.standard.string(forKey: "AppleInterfaceStyle")?.caseInsensitiveCompare("Dark") == .orderedSame
+        if let globalStyle = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleInterfaceStyle"] as? String {
+            return globalStyle.caseInsensitiveCompare("Dark") == .orderedSame
+        }
+        if let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") {
+            return style.caseInsensitiveCompare("Dark") == .orderedSame
+        }
+        if NSApp?.appearance == nil,
+           let match = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) {
+            return match == .darkAqua
+        }
+        return false
     }
 }
 

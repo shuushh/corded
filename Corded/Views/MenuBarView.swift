@@ -5,9 +5,7 @@ struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
 
     private var visibleSelectedCount: Int {
-        coordinator.filteredMediaItems.reduce(0) { count, item in
-            count + (coordinator.selectedItemIDs.contains(item.id) ? 1 : 0)
-        }
+        coordinator.visibleSelectedCount
     }
 
     private func deviceSubtitle(for device: ConnectedDevice) -> String {

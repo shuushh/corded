@@ -40,6 +40,8 @@ if [ -f "${PROJECT_DIR}/Corded/Resources/Credits.rtf" ]; then
 fi
 
 # Inside-out ad-hoc code signing with strict offline entitlements
+chmod 755 "${APP_STAGED}/Contents/Resources/adb"
+chmod 755 "${APP_STAGED}/Contents/PlugIns/CordedFileProvider.appex/Contents/Resources/adb"
 codesign --force --sign - "${APP_STAGED}/Contents/Frameworks/libusb-1.0.0.dylib"
 codesign --force --sign - "${APP_STAGED}/Contents/Frameworks/libmtp.9.dylib"
 codesign --force --sign - "${APP_STAGED}/Contents/Resources/adb"

@@ -6,8 +6,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let client = FileProviderADBClient.shared
     private let iphoneClient = FileProviderIPhoneClient.shared
     private let downloadGuard = FinderDownloadGuard()
-    private let fetchConcurrencySemaphore = DispatchSemaphore(
-        value: SharedConstants.FinderCachePolicy.maxConcurrentFetches
+    private let fetchSlotQueue = FetchSlotQueue(
+        maxConcurrent: SharedConstants.FinderCachePolicy.maxConcurrentFetches
     )
     private let evictionScheduler: FinderEvictionScheduler
     private let bridgePollQueue = DispatchQueue(label: "com.corded.fileprovider.bridge-poll", qos: .userInitiated)
@@ -20,6 +20,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     }
 
     func invalidate() {
+        client.yieldUSBToHostApp()
         iphoneClient.yieldToHostApp()
         evictionScheduler.evictAllTrackedImmediately()
         evictionScheduler.cleanupStaleTempFiles()
@@ -43,7 +44,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         switch parsed {
         case .root:
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
+                guard let self else {
+                    completionHandler(nil, CocoaError(.userCancelled))
+                    return
+                }
                 let versionTag = FileProviderEnumerator.rootContainerVersionTag(using: self.client)
                 progress.completedUnitCount = 1
                 completionHandler(FileProviderItem(rootVersionTag: versionTag), nil)
@@ -51,7 +55,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
         case .statusNote(let kind):
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
+                guard let self else {
+                    completionHandler(nil, CocoaError(.userCancelled))
+                    return
+                }
                 let activeKinds = FileProviderEnumerator.activeStatusNoteKinds(using: self.client, iphoneClient: self.iphoneClient)
                 progress.completedUnitCount = 1
                 if activeKinds.contains(kind) {
@@ -64,7 +71,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
         case .folder(let relativePath):
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
+                guard let self else {
+                    completionHandler(nil, CocoaError(.userCancelled))
+                    return
+                }
                 let norm = CordedItemID.normalize(relativePath)
                 if SharedConstants.isHostAppActiveMarkerPresent {
                     self.iphoneClient.yieldToHostApp()
@@ -116,12 +126,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
         case .file(let relativePath):
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
+                guard let self else {
+                    completionHandler(nil, CocoaError(.userCancelled))
+                    return
+                }
                 let norm = CordedItemID.normalize(relativePath)
-                let snapshot = SharedCatalogStore.load()
 
                 if SharedConstants.isHostAppActiveMarkerPresent,
-                   let rec = Self.findBridgeRecord(relativePath: norm, in: snapshot) {
+                   let rec = SharedCatalogStore.findRecord(normalizedRelativePath: norm) {
                     progress.completedUnitCount = 1
                     completionHandler(FileProviderItem(bridgeMediaRecord: rec), nil)
                     return
@@ -179,7 +191,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             let filename = FileProviderStatusContent.filename(for: kind)
             let body = FileProviderStatusContent.bodyText(for: kind, totalDeviceCount: totalCount)
             let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("\(UUID().uuidString)_\(filename)", isDirectory: false)
+                .appendingPathComponent("corded_fp_note_\(UUID().uuidString)_\(filename)", isDirectory: false)
             do {
                 try Data(body.utf8).write(to: tempURL, options: .atomic)
                 progress.completedUnitCount = 100
@@ -191,48 +203,52 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
         case .file(let relativePath):
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
+                guard let self else {
+                    completionHandler(nil, nil, CocoaError(.userCancelled))
+                    return
+                }
                 let norm = CordedItemID.normalize(relativePath)
-                let snapshot = SharedCatalogStore.load()
 
                 // Path A: Pull on demand through active Corded.app bridge (works for ADB Turbo, MTP & iPhone)
                 if SharedConstants.isHostAppActiveMarkerPresent,
-                   let rec = Self.findBridgeRecord(relativePath: norm, in: snapshot) {
+                   let rec = SharedCatalogStore.findRecord(normalizedRelativePath: norm) {
                     if progress.isCancelled {
                         completionHandler(nil, nil, CocoaError(.userCancelled))
                         return
                     }
-                    if let blockError = self.checkDownloadGuard(
-                        itemIdentifier: itemIdentifier,
-                        filename: rec.filename,
-                        fileSize: rec.fileSize
-                    ) {
-                        completionHandler(nil, nil, blockError)
+                    if let sizeError = self.checkSingleFileSizeLimit(filename: rec.filename, fileSize: rec.fileSize) {
+                        completionHandler(nil, nil, sizeError)
                         return
                     }
-                    guard self.acquireFetchSlot(progress: progress) else {
-                        self.downloadGuard.endFetch(
-                            itemIdentifier: itemIdentifier,
-                            fileSize: rec.fileSize,
-                            succeeded: false
-                        )
-                        completionHandler(nil, nil, CocoaError(.userCancelled))
-                        return
-                    }
-                    self.fetchViaHostBridge(record: rec, progress: progress) { [weak self] url, item, error in
-                        self?.fetchConcurrencySemaphore.signal()
-                        self?.downloadGuard.endFetch(
-                            itemIdentifier: itemIdentifier,
-                            fileSize: rec.fileSize,
-                            succeeded: error == nil
-                        )
-                        if error == nil {
-                            self?.evictionScheduler.recordMaterialized(
-                                identifier: itemIdentifier,
-                                fileSize: rec.fileSize
-                            )
+                    self.fetchSlotQueue.acquire(progress: progress) { [weak self] acquired in
+                        guard let self, acquired else {
+                            completionHandler(nil, nil, CocoaError(.userCancelled))
+                            return
                         }
-                        completionHandler(url, item, error)
+                        if let blockError = self.checkDownloadGuard(
+                            itemIdentifier: itemIdentifier,
+                            filename: rec.filename,
+                            fileSize: rec.fileSize
+                        ) {
+                            self.fetchSlotQueue.release()
+                            completionHandler(nil, nil, blockError)
+                            return
+                        }
+                        self.fetchViaHostBridge(record: rec, progress: progress) { [weak self] url, item, error in
+                            self?.fetchSlotQueue.release()
+                            self?.downloadGuard.endFetch(
+                                itemIdentifier: itemIdentifier,
+                                fileSize: rec.fileSize,
+                                succeeded: error == nil
+                            )
+                            if error == nil {
+                                self?.evictionScheduler.recordMaterialized(
+                                    identifier: itemIdentifier,
+                                    fileSize: rec.fileSize
+                                )
+                            }
+                            completionHandler(url, item, error)
+                        }
                     }
                     return
                 }
@@ -252,59 +268,61 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
                         return
                     }
-                    if let blockError = self.checkDownloadGuard(
-                        itemIdentifier: itemIdentifier,
-                        filename: entry.safeFilename,
-                        fileSize: entry.fileSize
-                    ) {
-                        completionHandler(nil, nil, blockError)
-                        return
-                    }
-                    guard self.acquireFetchSlot(progress: progress) else {
-                        self.downloadGuard.endFetch(
-                            itemIdentifier: itemIdentifier,
-                            fileSize: entry.fileSize,
-                            succeeded: false
-                        )
-                        completionHandler(nil, nil, CocoaError(.userCancelled))
+                    if let sizeError = self.checkSingleFileSizeLimit(filename: entry.safeFilename, fileSize: entry.fileSize) {
+                        completionHandler(nil, nil, sizeError)
                         return
                     }
                     let item = FileProviderItem(standaloneIPhoneEntry: entry)
-                    self.iphoneClient.downloadFile(safeFilename: safeName, progress: progress) { [weak self] result in
-                        self?.fetchConcurrencySemaphore.signal()
-                        switch result {
-                        case .success(let localTempURL):
-                            self?.downloadGuard.endFetch(
-                                itemIdentifier: itemIdentifier,
-                                fileSize: entry.fileSize,
-                                succeeded: true
-                            )
-                            self?.evictionScheduler.recordMaterialized(
-                                identifier: itemIdentifier,
-                                fileSize: entry.fileSize
-                            )
-                            completionHandler(localTempURL, item, nil)
-                        case .failure(let error):
-                            self?.downloadGuard.endFetch(
-                                itemIdentifier: itemIdentifier,
-                                fileSize: entry.fileSize,
-                                succeeded: false
-                            )
-                            if (error as NSError).domain == NSCocoaErrorDomain &&
-                               (error as NSError).code == CocoaError.userCancelled.rawValue {
-                                completionHandler(nil, nil, CocoaError(.userCancelled))
-                                return
+                    self.fetchSlotQueue.acquire(progress: progress) { [weak self] acquired in
+                        guard let self, acquired else {
+                            completionHandler(nil, nil, CocoaError(.userCancelled))
+                            return
+                        }
+                        if let blockError = self.checkDownloadGuard(
+                            itemIdentifier: itemIdentifier,
+                            filename: entry.safeFilename,
+                            fileSize: entry.fileSize
+                        ) {
+                            self.fetchSlotQueue.release()
+                            completionHandler(nil, nil, blockError)
+                            return
+                        }
+                        self.iphoneClient.downloadFile(safeFilename: safeName, progress: progress) { [weak self] result in
+                            self?.fetchSlotQueue.release()
+                            switch result {
+                            case .success(let localTempURL):
+                                self?.downloadGuard.endFetch(
+                                    itemIdentifier: itemIdentifier,
+                                    fileSize: entry.fileSize,
+                                    succeeded: true
+                                )
+                                self?.evictionScheduler.recordMaterialized(
+                                    identifier: itemIdentifier,
+                                    fileSize: entry.fileSize
+                                )
+                                completionHandler(localTempURL, item, nil)
+                            case .failure(let error):
+                                self?.downloadGuard.endFetch(
+                                    itemIdentifier: itemIdentifier,
+                                    fileSize: entry.fileSize,
+                                    succeeded: false
+                                )
+                                if (error as NSError).domain == NSCocoaErrorDomain &&
+                                   (error as NSError).code == CocoaError.userCancelled.rawValue {
+                                    completionHandler(nil, nil, CocoaError(.userCancelled))
+                                    return
+                                }
+                                let detail = error.localizedDescription
+                                SharedConstants.postFinderGuardNotice("Finder could not download \"\(entry.safeFilename)\": \(detail)")
+                                completionHandler(nil, nil, NSError(
+                                    domain: NSFileProviderErrorDomain,
+                                    code: NSFileProviderError.serverUnreachable.rawValue,
+                                    userInfo: [
+                                        NSLocalizedDescriptionKey: detail,
+                                        NSLocalizedFailureReasonErrorKey: detail
+                                    ]
+                                ))
                             }
-                            let detail = error.localizedDescription
-                            SharedConstants.postFinderGuardNotice("Finder could not download \"\(entry.safeFilename)\": \(detail)")
-                            completionHandler(nil, nil, NSError(
-                                domain: NSFileProviderErrorDomain,
-                                code: NSFileProviderError.cannotSynchronize.rawValue,
-                                userInfo: [
-                                    NSLocalizedDescriptionKey: detail,
-                                    NSLocalizedFailureReasonErrorKey: detail
-                                ]
-                            ))
                         }
                     }
                     return
@@ -321,64 +339,66 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
                         return
                     }
-                    if let blockError = self.checkDownloadGuard(
-                        itemIdentifier: itemIdentifier,
-                        filename: entry.name,
-                        fileSize: entry.fileSize
-                    ) {
-                        completionHandler(nil, nil, blockError)
-                        return
-                    }
-                    guard self.acquireFetchSlot(progress: progress) else {
-                        self.downloadGuard.endFetch(
-                            itemIdentifier: itemIdentifier,
-                            fileSize: entry.fileSize,
-                            succeeded: false
-                        )
-                        completionHandler(nil, nil, CocoaError(.userCancelled))
+                    if let sizeError = self.checkSingleFileSizeLimit(filename: entry.name, fileSize: entry.fileSize) {
+                        completionHandler(nil, nil, sizeError)
                         return
                     }
                     let item = FileProviderItem(remoteEntry: entry)
-                    self.client.pullFile(
-                        serial: serial,
-                        remotePath: remotePath,
-                        expectedSize: entry.fileSize,
-                        progress: progress
-                    ) { [weak self] result in
-                        self?.fetchConcurrencySemaphore.signal()
-                        switch result {
-                        case .success(let localTempURL):
-                            self?.downloadGuard.endFetch(
-                                itemIdentifier: itemIdentifier,
-                                fileSize: entry.fileSize,
-                                succeeded: true
-                            )
-                            self?.evictionScheduler.recordMaterialized(
-                                identifier: itemIdentifier,
-                                fileSize: entry.fileSize
-                            )
-                            completionHandler(localTempURL, item, nil)
-                        case .failure(let error):
-                            self?.downloadGuard.endFetch(
-                                itemIdentifier: itemIdentifier,
-                                fileSize: entry.fileSize,
-                                succeeded: false
-                            )
-                            if (error as NSError).domain == NSCocoaErrorDomain &&
-                               (error as NSError).code == CocoaError.userCancelled.rawValue {
-                                completionHandler(nil, nil, CocoaError(.userCancelled))
-                                return
+                    self.fetchSlotQueue.acquire(progress: progress) { [weak self] acquired in
+                        guard let self, acquired else {
+                            completionHandler(nil, nil, CocoaError(.userCancelled))
+                            return
+                        }
+                        if let blockError = self.checkDownloadGuard(
+                            itemIdentifier: itemIdentifier,
+                            filename: entry.name,
+                            fileSize: entry.fileSize
+                        ) {
+                            self.fetchSlotQueue.release()
+                            completionHandler(nil, nil, blockError)
+                            return
+                        }
+                        self.client.pullFile(
+                            serial: serial,
+                            remotePath: remotePath,
+                            expectedSize: entry.fileSize,
+                            progress: progress
+                        ) { [weak self] result in
+                            self?.fetchSlotQueue.release()
+                            switch result {
+                            case .success(let localTempURL):
+                                self?.downloadGuard.endFetch(
+                                    itemIdentifier: itemIdentifier,
+                                    fileSize: entry.fileSize,
+                                    succeeded: true
+                                )
+                                self?.evictionScheduler.recordMaterialized(
+                                    identifier: itemIdentifier,
+                                    fileSize: entry.fileSize
+                                )
+                                completionHandler(localTempURL, item, nil)
+                            case .failure(let error):
+                                self?.downloadGuard.endFetch(
+                                    itemIdentifier: itemIdentifier,
+                                    fileSize: entry.fileSize,
+                                    succeeded: false
+                                )
+                                if (error as NSError).domain == NSCocoaErrorDomain &&
+                                   (error as NSError).code == CocoaError.userCancelled.rawValue {
+                                    completionHandler(nil, nil, CocoaError(.userCancelled))
+                                    return
+                                }
+                                let detail = error.localizedDescription
+                                SharedConstants.postFinderGuardNotice("Finder could not download \"\(entry.name)\": \(detail)")
+                                completionHandler(nil, nil, NSError(
+                                    domain: NSFileProviderErrorDomain,
+                                    code: NSFileProviderError.serverUnreachable.rawValue,
+                                    userInfo: [
+                                        NSLocalizedDescriptionKey: detail,
+                                        NSLocalizedFailureReasonErrorKey: detail
+                                    ]
+                                ))
                             }
-                            let detail = error.localizedDescription
-                            SharedConstants.postFinderGuardNotice("Finder could not download \"\(entry.name)\": \(detail)")
-                            completionHandler(nil, nil, NSError(
-                                domain: NSFileProviderErrorDomain,
-                                code: NSFileProviderError.cannotSynchronize.rawValue,
-                                userInfo: [
-                                    NSLocalizedDescriptionKey: detail,
-                                    NSLocalizedFailureReasonErrorKey: detail
-                                ]
-                            ))
                         }
                     }
                     return
@@ -388,7 +408,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 SharedConstants.postFinderGuardNotice("Finder could not download \"\(norm)\": \(unreachableMsg)")
                 completionHandler(nil, nil, NSError(
                     domain: NSFileProviderErrorDomain,
-                    code: NSFileProviderError.cannotSynchronize.rawValue,
+                    code: NSFileProviderError.serverUnreachable.rawValue,
                     userInfo: [
                         NSLocalizedDescriptionKey: unreachableMsg,
                         NSLocalizedFailureReasonErrorKey: unreachableMsg
@@ -420,6 +440,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let reqURL = reqDir.appendingPathComponent("\(reqID).json", isDirectory: false)
+        let cancelURL = reqDir.appendingPathComponent("\(reqID).cancel", isDirectory: false)
         let respURL = respDir.appendingPathComponent("\(reqID).json", isDirectory: false)
 
         do {
@@ -449,10 +470,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         }
 
         progress.cancellationHandler = { [weak self] in
-            self?.bridgePollQueue.async {
+            let work = {
                 try? FileManager.default.removeItem(at: reqURL)
                 try? FileManager.default.removeItem(at: respURL)
+                try? Data("1".utf8).write(to: cancelURL, options: .atomic)
                 finishOnce(nil, nil, CocoaError(.userCancelled))
+            }
+            if let self {
+                self.bridgePollQueue.async(execute: work)
+            } else {
+                work()
             }
         }
 
@@ -461,6 +488,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             if progress.isCancelled {
                 try? FileManager.default.removeItem(at: reqURL)
                 try? FileManager.default.removeItem(at: respURL)
+                try? Data("1".utf8).write(to: cancelURL, options: .atomic)
                 finishOnce(nil, nil, CocoaError(.userCancelled))
                 return
             }
@@ -470,10 +498,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                let resp = try? decoder.decode(FinderPullResponse.self, from: respData) {
                 try? FileManager.default.removeItem(at: respURL)
                 if let stagedName = resp.stagedFilename {
-                    let stagedURL = stageDir.appendingPathComponent(SafeFileTransfer.sanitizeFilename(stagedName))
+                    let leafName = (stagedName as NSString).lastPathComponent
+                    let stagedURL = stageDir.appendingPathComponent(leafName, isDirectory: false)
                     let tempURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("\(UUID().uuidString)_\(SafeFileTransfer.sanitizeFilename(rec.filename))")
+                        .appendingPathComponent("corded_fp_\(UUID().uuidString)_\(SafeFileTransfer.sanitizeFilename(rec.filename))")
                     do {
+                        try SafeFileTransfer.ensureContained(url: stagedURL, inside: stageDir)
                         try FileManager.default.moveItem(at: stagedURL, to: tempURL)
                         // Touch temp file mtime to "now" so stale-temp cleanup never mistakes
                         // a photo's original EXIF date (months/years old) for an orphaned temp file!
@@ -485,7 +515,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         SharedConstants.postFinderGuardNotice("Finder could not finalize \"\(rec.filename)\": \(detail)")
                         finishOnce(nil, nil, NSError(
                             domain: NSFileProviderErrorDomain,
-                            code: NSFileProviderError.cannotSynchronize.rawValue,
+                            code: NSFileProviderError.serverUnreachable.rawValue,
                             userInfo: [
                                 NSLocalizedDescriptionKey: detail,
                                 NSLocalizedFailureReasonErrorKey: detail
@@ -498,7 +528,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     SharedConstants.postFinderGuardNotice("Finder could not download \"\(rec.filename)\": \(message)")
                     finishOnce(nil, nil, NSError(
                         domain: NSFileProviderErrorDomain,
-                        code: NSFileProviderError.cannotSynchronize.rawValue,
+                        code: NSFileProviderError.serverUnreachable.rawValue,
                         userInfo: [
                             NSLocalizedDescriptionKey: message,
                             NSLocalizedFailureReasonErrorKey: message
@@ -514,7 +544,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 SharedConstants.postFinderGuardNotice(timeoutMsg)
                 finishOnce(nil, nil, NSError(
                     domain: NSFileProviderErrorDomain,
-                    code: NSFileProviderError.cannotSynchronize.rawValue,
+                    code: NSFileProviderError.serverUnreachable.rawValue,
                     userInfo: [
                         NSLocalizedDescriptionKey: timeoutMsg,
                         NSLocalizedFailureReasonErrorKey: timeoutMsg
@@ -525,28 +555,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         timer.resume()
     }
 
-    private static func findBridgeRecord(relativePath norm: String, in snapshot: SharedCatalogSnapshot) -> SharedMediaRecord? {
-        snapshot.mediaItems.first { rec in
-            let folder = CordedItemID.normalize(rec.folderPath)
-            let safeName = SafeFileTransfer.sanitizeFilename(rec.filename)
-            let recPath = folder.isEmpty ? safeName : "\(folder)/\(safeName)"
-            return recPath == norm
-        }
-    }
-
-    /// Waits for a concurrency slot in 100ms slices so cancelling in Finder breaks out immediately
-    /// instead of stalling or triggering a false bulk-download cooldown.
-    private func acquireFetchSlot(progress: Progress) -> Bool {
-        while !progress.isCancelled {
-            if fetchConcurrencySemaphore.wait(timeout: .now() + 0.1) == .success {
-                if progress.isCancelled {
-                    fetchConcurrencySemaphore.signal()
-                    return false
-                }
-                return true
-            }
-        }
-        return false
+    private func checkSingleFileSizeLimit(filename: String, fileSize: Int64) -> NSError? {
+        let safeBytes = max(fileSize, 0)
+        guard safeBytes > SharedConstants.FinderCachePolicy.maxSingleFileBytes else { return nil }
+        let sizeStr = ByteCountFormatter.string(fromByteCount: safeBytes, countStyle: .file)
+        let message = "Skipped caching \"\(filename)\" (\(sizeStr)) in Finder to protect Mac storage (limit \(SharedConstants.FinderCachePolicy.maxSingleFileDisplay)). Open the Corded app to copy large videos directly."
+        SharedConstants.postFinderGuardNotice(message)
+        return NSError(
+            domain: NSFileProviderErrorDomain,
+            code: NSFileProviderError.cannotSynchronize.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
     }
 
     // MARK: - Read-Only Safety Enforcement
@@ -595,8 +614,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             changedFields.contains(.filename) ||
             changedFields.contains(.parentItemIdentifier)
         if !mutatesFileOrStructure {
-            completionHandler(item, [], false, nil)
-            progress.completedUnitCount = 1
+            // Resolve authoritative FileProviderItem so fileproviderd receives complete version/capabilities
+            _ = self.item(for: item.itemIdentifier, request: request) { resolvedItem, _ in
+                progress.completedUnitCount = 1
+                completionHandler(resolvedItem ?? item, [], false, nil)
+            }
             return progress
         }
         completionHandler(nil, [], false, Self.readOnlyError)
@@ -881,14 +903,107 @@ private final class FinderEvictionScheduler {
 
             let cutoff = Date().addingTimeInterval(-600.0)
             for url in entries {
-                // Never delete the active ADB UNIX domain socket
-                if url.pathExtension == "sock" { continue }
+                // Only clean up Corded-prefixed temp files/dirs so we never touch Apple framework temp files
+                let name = url.lastPathComponent
+                guard name.hasPrefix("corded_fp_") else { continue }
                 let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .addedToDirectoryDateKey, .creationDateKey])
                 let dates = [vals?.addedToDirectoryDate, vals?.contentModificationDate, vals?.creationDate].compactMap { $0 }
                 let newest = dates.max() ?? .distantFuture
                 if newest < cutoff {
                     try? fm.removeItem(at: url)
                 }
+            }
+        }
+    }
+}
+
+/// Non-blocking async concurrency gate for Finder file fetches (no GCD worker thread polling).
+private final class FetchSlotQueue {
+    private final class Waiter {
+        let progress: Progress
+        let handler: (Bool) -> Void
+        var completed = false
+
+        init(progress: Progress, handler: @escaping (Bool) -> Void) {
+            self.progress = progress
+            self.handler = handler
+        }
+    }
+
+    private let maxConcurrent: Int
+    private let lock = NSLock()
+    private var activeCount = 0
+    private var waiters: [Waiter] = []
+    private let dispatchQueue = DispatchQueue(label: "com.corded.fileprovider.fetch-slots", qos: .userInitiated, attributes: .concurrent)
+
+    init(maxConcurrent: Int) {
+        self.maxConcurrent = max(1, maxConcurrent)
+    }
+
+    func acquire(progress: Progress, completion: @escaping (Bool) -> Void) {
+        let waiter = Waiter(progress: progress, handler: completion)
+
+        let grantImmediately: Bool = lock.withLock {
+            if progress.isCancelled {
+                waiter.completed = true
+                return false
+            }
+            if activeCount < maxConcurrent {
+                activeCount += 1
+                waiter.completed = true
+                return true
+            }
+            waiters.append(waiter)
+            return false
+        }
+
+        if grantImmediately {
+            completion(true)
+            return
+        }
+
+        if progress.isCancelled {
+            completion(false)
+            return
+        }
+
+        progress.cancellationHandler = { [weak self, weak waiter] in
+            guard let self, let waiter else { return }
+            let shouldFail: Bool = self.lock.withLock {
+                guard !waiter.completed else { return false }
+                waiter.completed = true
+                self.waiters.removeAll { $0 === waiter }
+                return true
+            }
+            if shouldFail {
+                waiter.handler(false)
+            }
+        }
+    }
+
+    func release() {
+        let nextWaiter: Waiter? = lock.withLock {
+            while !waiters.isEmpty {
+                let candidate = waiters.removeFirst()
+                if candidate.completed || candidate.progress.isCancelled {
+                    if !candidate.completed {
+                        candidate.completed = true
+                        let failHandler = candidate.handler
+                        dispatchQueue.async { failHandler(false) }
+                    }
+                    continue
+                }
+                candidate.completed = true
+                candidate.progress.cancellationHandler = nil
+                return candidate
+            }
+            activeCount = max(0, activeCount - 1)
+            return nil
+        }
+
+        if let nextWaiter {
+            dispatchQueue.async {
+                nextWaiter.handler(true)
             }
         }
     }

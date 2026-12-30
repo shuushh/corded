@@ -86,28 +86,35 @@ struct FinderExtensionSettings: Codable, Equatable {
 enum FinderSettingsStore {
     private static let lock = NSLock()
     private static var cachedModDate: Date?
+    private static var cachedFileSize: Int64?
+    private static var cachedInode: UInt64?
     private static var cachedValue: FinderExtensionSettings = FinderExtensionSettings()
 
     static func load() -> FinderExtensionSettings {
         guard let url = SharedConstants.finderSettingsURL else {
             return FinderExtensionSettings()
         }
-        let modDate = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-        if let modDate,
-           let hit = lock.withLock({ cachedModDate == modDate ? cachedValue : nil }) {
-            return hit
-        }
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(FinderExtensionSettings.self, from: data) else {
-            return FinderExtensionSettings()
-        }
-        if let modDate {
-            lock.withLock {
-                cachedModDate = modDate
-                cachedValue = decoded
+        return lock.withLock {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let modDate = attrs?[.modificationDate] as? Date
+            let size = (attrs?[.size] as? NSNumber)?.int64Value
+            let inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
+            if let modDate,
+               cachedModDate == modDate,
+               cachedFileSize == size,
+               cachedInode == inode {
+                return cachedValue
             }
+            guard let data = try? Data(contentsOf: url),
+                  let decoded = try? JSONDecoder().decode(FinderExtensionSettings.self, from: data) else {
+                return FinderExtensionSettings()
+            }
+            cachedModDate = modDate
+            cachedFileSize = size
+            cachedInode = inode
+            cachedValue = decoded
+            return decoded
         }
-        return decoded
     }
 
     static func save(_ settings: FinderExtensionSettings) {
@@ -116,9 +123,14 @@ enum FinderSettingsStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(settings) else { return }
         try? data.write(to: url, options: .atomic)
-        let modDate = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let modDate = attrs?[.modificationDate] as? Date
+        let size = (attrs?[.size] as? NSNumber)?.int64Value
+        let inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
         lock.withLock {
             cachedModDate = modDate
+            cachedFileSize = size
+            cachedInode = inode
             cachedValue = settings
         }
     }
@@ -126,9 +138,62 @@ enum FinderSettingsStore {
 
 enum SharedCatalogStore {
     private static let cacheLock = NSLock()
+    private static let loadLock = NSLock()
     private static var cachedModDate: Date?
     private static var cachedFileSize: Int64?
+    private static var cachedInode: UInt64?
     private static var cachedSnapshot: SharedCatalogSnapshot?
+    private static var cachedPathIndex: [String: SharedMediaRecord]?
+
+    static func clearMemoryCache() {
+        cacheLock.withLock {
+            cachedModDate = nil
+            cachedFileSize = nil
+            cachedInode = nil
+            cachedSnapshot = nil
+            cachedPathIndex = nil
+        }
+    }
+
+    static func normalizeFolderPath(_ raw: String) -> String {
+        var norm = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if norm.hasPrefix("sdcard/") {
+            norm = String(norm.dropFirst("sdcard/".count))
+        } else if norm == "sdcard" {
+            norm = ""
+        } else if norm.hasPrefix("storage/emulated/0/") {
+            norm = String(norm.dropFirst("storage/emulated/0/".count))
+        }
+        return norm
+    }
+
+    private static func buildPathIndex(for snapshot: SharedCatalogSnapshot) -> [String: SharedMediaRecord] {
+        var index: [String: SharedMediaRecord] = [:]
+        index.reserveCapacity(snapshot.mediaItems.count)
+        for rec in snapshot.mediaItems {
+            let folder = normalizeFolderPath(rec.folderPath)
+            let safeName = SafeFileTransfer.sanitizeFilename(rec.filename)
+            let key = folder.isEmpty ? safeName : "\(folder)/\(safeName)"
+            if index[key] == nil {
+                index[key] = rec
+            }
+        }
+        return index
+    }
+
+    /// O(1) lookup of a bridge record by normalized relative path using the cached index.
+    static func findRecord(normalizedRelativePath norm: String) -> SharedMediaRecord? {
+        let snapshot = load()
+        let index: [String: SharedMediaRecord] = cacheLock.withLock {
+            if let existing = cachedPathIndex {
+                return existing
+            }
+            let built = buildPathIndex(for: snapshot)
+            cachedPathIndex = built
+            return built
+        }
+        return index[norm]
+    }
 
     static func save(_ snapshot: SharedCatalogSnapshot) {
         guard let url = SharedConstants.catalogFileURL else { return }
@@ -150,10 +215,13 @@ enum SharedCatalogStore {
             if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                let modDate = attrs[.modificationDate] as? Date,
                let size = (attrs[.size] as? NSNumber)?.int64Value {
+                let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
                 cacheLock.withLock {
                     cachedModDate = modDate
                     cachedFileSize = size
+                    cachedInode = inode
                     cachedSnapshot = snapshot
+                    cachedPathIndex = nil
                 }
             }
         } catch {
@@ -168,34 +236,55 @@ enum SharedCatalogStore {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let modDate = attrs?[.modificationDate] as? Date
         let size = (attrs?[.size] as? NSNumber)?.int64Value
+        let inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
 
         if let modDate, let size {
             if let hit = cacheLock.withLock({ () -> SharedCatalogSnapshot? in
-                guard cachedModDate == modDate, cachedFileSize == size else { return nil }
+                guard cachedModDate == modDate,
+                      cachedFileSize == size,
+                      cachedInode == inode else { return nil }
                 return cachedSnapshot
             }) {
                 return hit
             }
         }
 
-        guard let data = try? Data(contentsOf: url) else {
-            cacheLock.withLock {
-                cachedModDate = nil
-                cachedFileSize = nil
-                cachedSnapshot = nil
+        // Single-flight decode so concurrent File Provider threads never decode a 15-20 MB
+        // 50K-item catalog_snapshot.json in parallel.
+        return loadLock.withLock {
+            let freshAttrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let freshModDate = freshAttrs?[.modificationDate] as? Date
+            let freshSize = (freshAttrs?[.size] as? NSNumber)?.int64Value
+            let freshInode = (freshAttrs?[.systemFileNumber] as? NSNumber)?.uint64Value
+
+            if let freshModDate, let freshSize {
+                if let hit = cacheLock.withLock({ () -> SharedCatalogSnapshot? in
+                    guard cachedModDate == freshModDate,
+                          cachedFileSize == freshSize,
+                          cachedInode == freshInode else { return nil }
+                    return cachedSnapshot
+                }) {
+                    return hit
+                }
             }
-            return .empty
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let decoded = (try? decoder.decode(SharedCatalogSnapshot.self, from: data)) ?? .empty
-        if let modDate, let size {
-            cacheLock.withLock {
-                cachedModDate = modDate
-                cachedFileSize = size
-                cachedSnapshot = decoded
+
+            guard let data = try? Data(contentsOf: url) else {
+                clearMemoryCache()
+                return .empty
             }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let decoded = (try? decoder.decode(SharedCatalogSnapshot.self, from: data)) ?? .empty
+            if let freshModDate, let freshSize {
+                cacheLock.withLock {
+                    cachedModDate = freshModDate
+                    cachedFileSize = freshSize
+                    cachedInode = freshInode
+                    cachedSnapshot = decoded
+                    cachedPathIndex = nil
+                }
+            }
+            return decoded
         }
-        return decoded
     }
 }

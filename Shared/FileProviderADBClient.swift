@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct ADBRemoteEntry: Codable, Hashable {
@@ -20,12 +21,21 @@ enum ADBStatusSummary: Equatable {
 final class FileProviderADBClient {
     static let shared = FileProviderADBClient()
 
+    private struct CachedMetadataEntry {
+        let entry: ADBRemoteEntry
+        let cachedAt: Date
+    }
+
     private let metadataLock = NSLock()
-    private var metadataCache: [String: ADBRemoteEntry] = [:]
+    private var metadataCache: [String: CachedMetadataEntry] = [:]
+    private static let maxMetadataCacheEntries = 10_000
+    private static let metadataCacheTTL: TimeInterval = 120.0
     private let idleLock = NSLock()
+    private var activePullCount: Int = 0
     private var idleShutdownWork: DispatchWorkItem?
     private var hostWatchTimer: DispatchSourceTimer?
     private let detectLock = NSLock()
+    private let yieldLock = NSLock()
 
     private var adbExecutableURL: URL? {
         // 1. Extension's own bundled Resources/adb (preferred inside App Sandbox)
@@ -64,18 +74,27 @@ final class FileProviderADBClient {
     /// Stops the File Provider's own local `adb` daemon immediately so `Corded.app` gets exclusive
     /// uncontested USB ADB access whenever the main app launches.
     func yieldUSBToHostApp() {
-        idleLock.withLock {
-            idleShutdownWork?.cancel()
-            idleShutdownWork = nil
-            hostWatchTimer?.cancel()
-            hostWatchTimer = nil
+        yieldLock.withLock {
+            idleLock.withLock {
+                idleShutdownWork?.cancel()
+                idleShutdownWork = nil
+                hostWatchTimer?.cancel()
+                hostWatchTimer = nil
+            }
+            clearMemoryCache()
+            let sockPath = SharedConstants.localADBSocketPath(suffix: "fp-adb")
+            if FileManager.default.fileExists(atPath: sockPath) {
+                _ = try? runADB(arguments: ["kill-server"], timeout: 2.0, scheduleIdleShutdown: false)
+                try? FileManager.default.removeItem(atPath: sockPath)
+            }
+            SharedConstants.setFPADBActiveMarker(false)
         }
-        let sockPath = SharedConstants.localADBSocketPath(suffix: "fp-adb")
-        if FileManager.default.fileExists(atPath: sockPath) {
-            _ = try? runADB(arguments: ["kill-server"], timeout: 2.0, scheduleIdleShutdown: false)
-            try? FileManager.default.removeItem(atPath: sockPath)
+    }
+
+    func clearMemoryCache() {
+        metadataLock.withLock {
+            metadataCache.removeAll(keepingCapacity: false)
         }
-        SharedConstants.setFPADBActiveMarker(false)
     }
 
     private func bumpIdleShutdownTimer() {
@@ -83,7 +102,13 @@ final class FileProviderADBClient {
         idleLock.withLock {
             idleShutdownWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                self?.yieldUSBToHostApp()
+                guard let self else { return }
+                let hasActivePulls = self.idleLock.withLock { self.activePullCount > 0 }
+                if hasActivePulls {
+                    self.bumpIdleShutdownTimer()
+                    return
+                }
+                self.yieldUSBToHostApp()
             }
             idleShutdownWork = work
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45.0, execute: work)
@@ -285,6 +310,15 @@ final class FileProviderADBClient {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            self.idleLock.withLock { self.activePullCount += 1 }
+            self.bumpIdleShutdownTimer()
+            defer {
+                self.idleLock.withLock {
+                    self.activePullCount = max(0, self.activePullCount - 1)
+                }
+                self.bumpIdleShutdownTimer()
+            }
+
             do {
                 try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
             } catch {
@@ -304,30 +338,60 @@ final class FileProviderADBClient {
 
             progress.totalUnitCount = max(expectedSize, 1)
             progress.completedUnitCount = 0
+
+            let cancelLock = NSLock()
+            var didLaunch = false
             progress.cancellationHandler = {
-                if process.isRunning {
-                    process.terminate()
+                cancelLock.withLock {
+                    if didLaunch && process.isRunning {
+                        process.terminate()
+                    }
                 }
             }
 
+            if cancelLock.withLock({ progress.isCancelled }) {
+                try? FileManager.default.removeItem(at: tempDir)
+                completion(.failure(CocoaError(.userCancelled)))
+                return
+            }
+
             // Stream byte progress from growing `.part` file into Finder's native Progress bar
+            let monitorLock = NSLock()
+            var monitorFinished = false
             let monitorTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
             monitorTimer.schedule(deadline: .now() + 0.15, repeating: 0.15)
             monitorTimer.setEventHandler {
+                let isDone = monitorLock.withLock { monitorFinished }
+                guard !isDone else { return }
                 if let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
                    let written = attrs[.size] as? NSNumber {
                     let bytes = min(written.int64Value, max(expectedSize, 1))
-                    progress.completedUnitCount = bytes
+                    monitorLock.withLock {
+                        if !monitorFinished {
+                            progress.completedUnitCount = bytes
+                        }
+                    }
                 }
             }
             monitorTimer.resume()
 
+            func stopMonitor() {
+                monitorLock.withLock { monitorFinished = true }
+                monitorTimer.cancel()
+            }
+
             do {
                 try process.run()
+                cancelLock.withLock {
+                    didLaunch = true
+                    if progress.isCancelled && process.isRunning {
+                        process.terminate()
+                    }
+                }
                 let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
                 try? stderrPipe.fileHandleForReading.close()
                 process.waitUntilExit()
-                monitorTimer.cancel()
+                stopMonitor()
 
                 if progress.isCancelled || process.terminationReason == .uncaughtSignal {
                     try? FileManager.default.removeItem(at: tempDir)
@@ -352,7 +416,7 @@ final class FileProviderADBClient {
                 progress.completedUnitCount = progress.totalUnitCount
                 completion(.success(finalURL))
             } catch {
-                monitorTimer.cancel()
+                stopMonitor()
                 try? FileManager.default.removeItem(at: tempDir)
                 completion(.failure(error))
             }
@@ -389,6 +453,12 @@ final class FileProviderADBClient {
         let timeoutWork = DispatchWorkItem {
             if process.isRunning {
                 process.terminate()
+                let pid = process.processIdentifier
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                    if process.isRunning && pid > 0 {
+                        kill(pid, SIGKILL)
+                    }
+                }
             }
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
@@ -455,16 +525,32 @@ final class FileProviderADBClient {
     }
 
     private func cacheEntries(_ entries: [ADBRemoteEntry]) {
+        let now = Date()
         metadataLock.withLock {
+            if metadataCache.count + entries.count > Self.maxMetadataCacheEntries {
+                let cutoff = now.addingTimeInterval(-Self.metadataCacheTTL)
+                metadataCache = metadataCache.filter { $0.value.cachedAt >= cutoff }
+                if metadataCache.count + entries.count > Self.maxMetadataCacheEntries {
+                    metadataCache.removeAll(keepingCapacity: false)
+                }
+            }
             for entry in entries {
-                metadataCache[cacheKey(serial: entry.serial, remotePath: entry.remotePath)] = entry
+                metadataCache[cacheKey(serial: entry.serial, remotePath: entry.remotePath)] =
+                    CachedMetadataEntry(entry: entry, cachedAt: now)
             }
         }
     }
 
     private func cachedEntry(serial: String, remotePath: String) -> ADBRemoteEntry? {
-        metadataLock.withLock {
-            metadataCache[cacheKey(serial: serial, remotePath: remotePath)]
+        let now = Date()
+        return metadataLock.withLock {
+            let key = cacheKey(serial: serial, remotePath: remotePath)
+            guard let item = metadataCache[key] else { return nil }
+            if now.timeIntervalSince(item.cachedAt) > Self.metadataCacheTTL {
+                metadataCache.removeValue(forKey: key)
+                return nil
+            }
+            return item.entry
         }
     }
 
@@ -612,7 +698,8 @@ final class FileProviderADBClient {
             result.append(String(line[start..<idx]))
         }
 
-        while idx < end && (line[idx] == " " || line[idx] == "\t") {
+        // Advance past exactly one whitespace separator before the filename so leading spaces in filenames are preserved.
+        if idx < end && (line[idx] == " " || line[idx] == "\t") {
             idx = line.index(after: idx)
         }
         if idx < end {

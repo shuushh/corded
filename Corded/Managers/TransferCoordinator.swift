@@ -36,7 +36,11 @@ final class TransferCoordinator: ObservableObject {
     @Published private(set) var yearGroups: [YearTimelineGroup] = []
     @Published var thumbnails: [String: NSImage] = [:]
     @Published var videoDurations: [String: TimeInterval] = [:]
-    @Published var selectedItemIDs: Set<String> = []
+    @Published var selectedItemIDs: Set<String> = [] {
+        didSet { recomputeSelectionMetrics() }
+    }
+    @Published private(set) var visibleSelectedCount: Int = 0
+    @Published private(set) var selectedTotalSizeText: String = "Zero KB"
 
     @Published var filter: MediaFilter = .all {
         didSet { recomputeFilteredAndGroupedMedia() }
@@ -56,7 +60,10 @@ final class TransferCoordinator: ObservableObject {
     }
     @Published var layoutMode: ViewLayoutMode = .grid
     @Published var searchText: String = "" {
-        didSet { recomputeFilteredAndGroupedMedia() }
+        didSet {
+            guard oldValue != searchText else { return }
+            scheduleDebouncedSearchRecompute()
+        }
     }
 
     @Published var useFasterADBMode: Bool = true {
@@ -102,8 +109,12 @@ final class TransferCoordinator: ObservableObject {
     private var iPhoneDevices: [ConnectedDevice] = []
     private var androidDevices: [ConnectedDevice] = []
     private var mediaCacheByDevice: [String: [MediaItem]] = [:]
+    private var mediaByID: [String: MediaItem] = [:]
     private var storageMetadataByDevice: [String: (model: String, serial: String, volumes: [DeviceStorageVolume], folders: [String])] = [:]
     private var importedRecords: [SharedMediaRecord] = []
+    private var searchDebounceTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
+    private let catalogWriteQueue = DispatchQueue(label: "com.corded.app.catalog-write", qos: .utility)
 
     private final class TransferCancelToken: @unchecked Sendable {
         let id = UUID()
@@ -176,6 +187,13 @@ final class TransferCoordinator: ObservableObject {
         // Immediately mark host app active before registering the FileProvider domain & scanning
         SharedConstants.setHostAppActiveMarker(true)
         startHostHeartbeat()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            _ = self?.heartbeatGate.writeActiveIfRunning()
+        }
         wireManagers()
         registerFileProviderDomain()
         purgeBridgeStagingAndLegacyMirror()
@@ -208,6 +226,7 @@ final class TransferCoordinator: ObservableObject {
         }
         let sorted = sortItems(filtered, by: sortOption)
         filteredMediaItems = sorted
+        recomputeSelectionMetrics()
 
         guard groupingMode != .none else {
             yearGroups = []
@@ -309,11 +328,43 @@ final class TransferCoordinator: ObservableObject {
         }
     }
 
-    var selectedTotalSizeText: String {
-        let total = filteredMediaItems
-            .filter { selectedItemIDs.contains($0.id) }
-            .reduce(Int64(0)) { $0 + $1.fileSize }
-        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    private func scheduleDebouncedSearchRecompute() {
+        searchDebounceTask?.cancel()
+        if searchText.isEmpty {
+            recomputeFilteredAndGroupedMedia()
+            return
+        }
+        searchDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.recomputeFilteredAndGroupedMedia()
+        }
+    }
+
+    private func recomputeSelectionMetrics() {
+        guard !selectedItemIDs.isEmpty else {
+            visibleSelectedCount = 0
+            selectedTotalSizeText = "Zero KB"
+            return
+        }
+        var count = 0
+        var totalBytes: Int64 = 0
+        for item in filteredMediaItems where selectedItemIDs.contains(item.id) {
+            count += 1
+            totalBytes += item.fileSize
+        }
+        visibleSelectedCount = count
+        selectedTotalSizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    }
+
+    private func rebuildMediaIDIndex() {
+        var map: [String: MediaItem] = [:]
+        for list in mediaCacheByDevice.values {
+            for item in list {
+                map[item.id] = item
+            }
+        }
+        mediaByID = map
     }
 
     var abbreviatedDestinationPath: String {
@@ -400,6 +451,12 @@ final class TransferCoordinator: ObservableObject {
 
         hostHeartbeatTask?.cancel()
         hostHeartbeatTask = nil
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
 
         deviceRefreshTask?.cancel()
         finderRequestTask?.cancel()
@@ -443,6 +500,7 @@ final class TransferCoordinator: ObservableObject {
             if thumbnailOrder.count > Self.maxCachedThumbnails {
                 let evicted = thumbnailOrder.removeFirst()
                 thumbnails.removeValue(forKey: evicted)
+                videoDurations.removeValue(forKey: evicted)
             }
         }
         thumbnails[itemID] = image
@@ -471,6 +529,7 @@ final class TransferCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.mediaCacheByDevice[deviceID] = items
+                self.rebuildMediaIDIndex()
                 if self.selectedDeviceID == deviceID {
                     self.mediaItems = items
                     if !items.isEmpty,
@@ -708,6 +767,7 @@ final class TransferCoordinator: ObservableObject {
         let activeIDs = Set(combined.map(\.id))
         mediaCacheByDevice = mediaCacheByDevice.filter { activeIDs.contains($0.key) }
         storageMetadataByDevice = storageMetadataByDevice.filter { activeIDs.contains($0.key) }
+        rebuildMediaIDIndex()
 
         if let currentID = selectedDeviceID, combined.contains(where: { $0.id == currentID }) {
             // Keep current selection; if it has no media loaded yet and isn't scanning, kick off load
@@ -824,8 +884,9 @@ final class TransferCoordinator: ObservableObject {
         mediaScanTask = Task { [weak self] in
             guard let self else { return }
             var wasTruncated = false
+            var lastUIUpdate = Date.distantPast
 
-            let applyPendingBatches: @MainActor () -> Void = { [weak self] in
+            let applyPendingBatches: @MainActor (Bool) -> Void = { [weak self] force in
                 guard let self, self.selectedDeviceID == targetDeviceID, !scanToken.isCancelled else {
                     pendingBatchesLock.withLock {
                         pendingBatchQueue.removeAll()
@@ -850,7 +911,14 @@ final class TransferCoordinator: ObservableObject {
                 let wasEmpty = self.mediaItems.isEmpty
                 var updated = self.mediaItems
                 updated.append(contentsOf: fresh)
-                updated.sort { $0.creationDate > $1.creationDate }
+                for item in fresh {
+                    self.mediaByID[item.id] = item
+                }
+                // Only pay the full O(N log N) sort when first items arrive, final flush, or throttled interval
+                if force || wasEmpty || Date().timeIntervalSince(lastUIUpdate) >= 0.25 {
+                    updated.sort { $0.creationDate > $1.creationDate }
+                    lastUIUpdate = Date()
+                }
                 self.mediaItems = updated
                 self.mediaCacheByDevice[targetDeviceID] = updated
                 if let lastFolder = fresh.last?.folderName {
@@ -879,7 +947,8 @@ final class TransferCoordinator: ObservableObject {
                         }
                         if shouldSchedule {
                             Task { @MainActor in
-                                applyPendingBatches()
+                                try? await Task.sleep(nanoseconds: 120_000_000)
+                                applyPendingBatches(false)
                             }
                         }
                     }
@@ -891,7 +960,7 @@ final class TransferCoordinator: ObservableObject {
             }
 
             // Drain any final streamed batches synchronously on MainActor before finishing
-            applyPendingBatches()
+            applyPendingBatches(true)
 
             guard !scanToken.isCancelled else { return }
             if self.selectedDeviceID == targetDeviceID {
@@ -1044,7 +1113,7 @@ final class TransferCoordinator: ObservableObject {
                     }
                 case .androidADB(let serial):
                     if let remotePath = item.remotePath,
-                       let img = await self.androidManager.fetchADBPhotoThumbnail(serial: serial, remotePath: remotePath) {
+                       let img = await self.androidManager.fetchADBPhotoThumbnail(serial: serial, remotePath: remotePath, fileSize: item.fileSize) {
                         self.storeThumbnail(img, for: item.id)
                     }
                 case .iPhone:
@@ -1155,6 +1224,7 @@ final class TransferCoordinator: ObservableObject {
         if let batchGroup {
             androidManager.cancelActiveADBTransfers(group: batchGroup)
         }
+        iPhoneManager.cancelActiveDownloads()
         progress.statusMessage = "Cancelling copy…"
     }
 
@@ -1308,6 +1378,7 @@ final class TransferCoordinator: ObservableObject {
                 item,
                 to: destDir,
                 policy: effectivePolicy,
+                isCancelled: isCancelled,
                 progressHandler: progressHandler
             )
         case .androidADB, .androidMTP:
@@ -1698,6 +1769,17 @@ final class TransferCoordinator: ObservableObject {
             }
 
             let finderPullToken = TransferCancelToken()
+            let cancelMarkerURL = reqDir.appendingPathComponent("\(req.requestID).cancel", isDirectory: false)
+            let isBridgePullCancelled: () -> Bool = {
+                if finderPullToken.isCancelled { return true }
+                if FileManager.default.fileExists(atPath: cancelMarkerURL.path) {
+                    finderPullToken.cancel()
+                    return true
+                }
+                return false
+            }
+            defer { try? FileManager.default.removeItem(at: cancelMarkerURL) }
+
             do {
                 let result: (finalURL: URL, skippedAsDuplicate: Bool)
                 do {
@@ -1706,9 +1788,10 @@ final class TransferCoordinator: ObservableObject {
                         into: stageDir,
                         policy: .alwaysRename,
                         cancelGroup: finderPullToken.id,
-                        isCancelled: { finderPullToken.isCancelled }
+                        isCancelled: isBridgePullCancelled
                     ) { _, _ in }
                 } catch AndroidTransferError.adbCommandFailed {
+                    if isBridgePullCancelled() { throw CocoaError(.userCancelled) }
                     // Brief one-shot retry if ADB's local sync pipe was resetting right after a batch cancel
                     try? await Task.sleep(nanoseconds: 350_000_000)
                     result = try await transferSingleItem(
@@ -1716,8 +1799,12 @@ final class TransferCoordinator: ObservableObject {
                         into: stageDir,
                         policy: .alwaysRename,
                         cancelGroup: finderPullToken.id,
-                        isCancelled: { finderPullToken.isCancelled }
+                        isCancelled: isBridgePullCancelled
                     ) { _, _ in }
+                }
+                if isBridgePullCancelled() {
+                    try? FileManager.default.removeItem(at: result.finalURL)
+                    continue
                 }
                 let okResp = FinderPullResponse(
                     requestID: req.requestID,
@@ -1728,6 +1815,9 @@ final class TransferCoordinator: ObservableObject {
                     try? respData.write(to: respURL, options: .atomic)
                 }
             } catch {
+                if isBridgePullCancelled() {
+                    continue
+                }
                 let errResp = FinderPullResponse(
                     requestID: req.requestID,
                     stagedFilename: nil,
@@ -1738,9 +1828,19 @@ final class TransferCoordinator: ObservableObject {
                 }
             }
         }
+        // Clean up any orphaned `.cancel` markers older than 60s
+        for fileURL in files where fileURL.pathExtension == "cancel" {
+            if let mod = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.modificationDate] as? Date,
+               Date().timeIntervalSince(mod) > 60.0 {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
     }
 
     private func findCachedMediaItem(id: String) -> MediaItem? {
+        if let hit = mediaByID[id] {
+            return hit
+        }
         for list in mediaCacheByDevice.values {
             if let found = list.first(where: { $0.id == id }) {
                 return found
@@ -1821,11 +1921,37 @@ final class TransferCoordinator: ObservableObject {
             hostAppActive: true,
             adbUnauthorized: adbState.isUnauthorized
         )
-        SharedCatalogStore.save(snapshot)
-        signalFinderDomainRefresh()
+        // Compute folder IDs from the in-memory array and write JSON off @MainActor so 50K libraries never stutter UI
+        var currentFolderIDs = Set<String>()
+        for rec in sharedMedia {
+            let folder = SharedCatalogStore.normalizeFolderPath(rec.folderPath)
+            guard !folder.isEmpty else { continue }
+            let parts = folder.split(separator: "/").map(String.init)
+            var current = ""
+            for part in parts {
+                current = current.isEmpty ? part : "\(current)/\(part)"
+                let b64 = Data(current.utf8).base64EncodedString()
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: "=", with: "")
+                currentFolderIDs.insert("dir:\(b64)")
+            }
+        }
+        let allToSignal = currentFolderIDs.union(lastSignaledFinderFolderIDs)
+        lastSignaledFinderFolderIDs = currentFolderIDs
+
+        catalogWriteQueue.async {
+            SharedCatalogStore.save(snapshot)
+            Self.signalFinderDomain(folderIDs: allToSignal)
+        }
     }
 
     private func signalFinderDomainRefresh() {
+        let folderIDs = lastSignaledFinderFolderIDs
+        Self.signalFinderDomain(folderIDs: folderIDs)
+    }
+
+    private nonisolated static func signalFinderDomain(folderIDs: Set<String>) {
         let domain = NSFileProviderDomain(
             identifier: NSFileProviderDomainIdentifier(SharedConstants.fileProviderDomainIdentifier),
             displayName: SharedConstants.fileProviderDomainDisplayName
@@ -1833,33 +1959,7 @@ final class TransferCoordinator: ObservableObject {
         if let manager = NSFileProviderManager(for: domain) {
             manager.signalEnumerator(for: .rootContainer) { _ in }
             manager.signalEnumerator(for: .workingSet) { _ in }
-            let snapshot = SharedCatalogStore.load()
-            var currentFolderIDs = Set<String>()
-            for rec in snapshot.mediaItems {
-                var folder = rec.folderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                if folder.hasPrefix("sdcard/") {
-                    folder = String(folder.dropFirst("sdcard/".count))
-                } else if folder == "sdcard" {
-                    folder = ""
-                } else if folder.hasPrefix("storage/emulated/0/") {
-                    folder = String(folder.dropFirst("storage/emulated/0/".count))
-                }
-                guard !folder.isEmpty else { continue }
-                let parts = folder.split(separator: "/").map(String.init)
-                var current = ""
-                for part in parts {
-                    current = current.isEmpty ? part : "\(current)/\(part)"
-                    let b64 = Data(current.utf8).base64EncodedString()
-                        .replacingOccurrences(of: "+", with: "-")
-                        .replacingOccurrences(of: "/", with: "_")
-                        .replacingOccurrences(of: "=", with: "")
-                    currentFolderIDs.insert("dir:\(b64)")
-                }
-            }
-            // Signal both newly active folders and any removed folders from the previous device
-            let allToSignal = currentFolderIDs.union(lastSignaledFinderFolderIDs)
-            lastSignaledFinderFolderIDs = currentFolderIDs
-            for folderID in allToSignal {
+            for folderID in folderIDs {
                 manager.signalEnumerator(for: NSFileProviderItemIdentifier(folderID)) { _ in }
             }
         }

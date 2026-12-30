@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import ImageIO
 
@@ -376,7 +377,27 @@ final class AndroidDeviceManager {
             let safeFolder = SafeFileTransfer.sanitizeFilename(folderFilter)
             roots = ["/sdcard/\(safeFolder)"]
         } else {
-            roots = ["/sdcard/DCIM", "/sdcard/Pictures", "/sdcard/Movies", "/sdcard/Download"]
+            // Dynamically discover user media folders on /sdcard (including custom folders like Recordings)
+            // while skipping internal Android system folders, falling back to the 4 defaults.
+            let defaultRoots = ["/sdcard/DCIM", "/sdcard/Pictures", "/sdcard/Movies", "/sdcard/Download"]
+            let excluded: Set<String> = ["android", "alarms", "notifications", "ringtones", "podcasts", "audiobooks"]
+            let priority = ["DCIM", "Pictures", "Movies", "Download", "Downloads", "Recordings", "Documents"]
+            if let rootListing = try? await runADB(arguments: ["-s", device.serial, "shell", "ls", "-1L", "--", SafeFileTransfer.posixShellQuote("/sdcard")], timeout: 5.0) {
+                let discovered = rootListing
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty && !$0.hasPrefix(".") && !excluded.contains($0.lowercased()) }
+                    .sorted { a, b in
+                        let ia = priority.firstIndex(where: { $0.caseInsensitiveCompare(a) == .orderedSame }) ?? 99
+                        let ib = priority.firstIndex(where: { $0.caseInsensitiveCompare(b) == .orderedSame }) ?? 99
+                        if ia != ib { return ia < ib }
+                        return a.localizedStandardCompare(b) == .orderedAscending
+                    }
+                    .map { "/sdcard/\($0)" }
+                roots = discovered.isEmpty ? defaultRoots : discovered
+            } else {
+                roots = defaultRoots
+            }
         }
 
         var seenPaths = Set<String>()
@@ -549,9 +570,10 @@ final class AndroidDeviceManager {
         return allowFullImageDecode ? NSImage(data: data) : nil
     }
 
-    /// Streams an in-memory downsampled photo thumbnail directly over ADB Turbo (`exec-out cat`)
-    /// without writing any temporary file to disk.
-    func fetchADBPhotoThumbnail(serial: String, remotePath: String, maxPixelSize: Int = 360) async -> NSImage? {
+    /// Streams an in-memory downsampled photo thumbnail directly over ADB Turbo without writing
+    /// any temporary file to disk. For larger photos (> 2 MB), reads only the first 256 KB to extract
+    /// the embedded EXIF thumbnail first so RAM stays minimal.
+    func fetchADBPhotoThumbnail(serial: String, remotePath: String, fileSize: Int64 = 0, maxPixelSize: Int = 360) async -> NSImage? {
         guard !isShuttingDown,
               (try? validateADBSerial(serial)) != nil,
               (try? validateRemotePath(remotePath)) != nil,
@@ -560,9 +582,30 @@ final class AndroidDeviceManager {
         }
 
         let quotedRemotePath = SafeFileTransfer.posixShellQuote(remotePath)
-        let fullArgs = ["-L", adbSocketArgument, "-s", serial, "exec-out", "cat", "--", quotedRemotePath]
 
-        return await Task.detached(priority: .utility) { [weak self] in
+        // Fast low-RAM EXIF header read (256 KB) for larger photos before falling back to full read
+        if fileSize > 2_000_000 {
+            let headArgs = ["-L", adbSocketArgument, "-s", serial, "exec-out", "head", "-c", "262144", "--", quotedRemotePath]
+            if let img = await runADBThumbnailCommand(adbURL: adbURL, arguments: headArgs, maxPixelSize: maxPixelSize, allowFullImageDecode: false) {
+                return img
+            }
+            // Avoid pulling huge (> 8 MB) files without EXIF thumbnails into RAM just for a grid preview
+            if fileSize > 8_000_000 {
+                return nil
+            }
+        }
+
+        let fullArgs = ["-L", adbSocketArgument, "-s", serial, "exec-out", "cat", "--", quotedRemotePath]
+        return await runADBThumbnailCommand(adbURL: adbURL, arguments: fullArgs, maxPixelSize: maxPixelSize, allowFullImageDecode: true)
+    }
+
+    private func runADBThumbnailCommand(
+        adbURL: URL,
+        arguments fullArgs: [String],
+        maxPixelSize: Int,
+        allowFullImageDecode: Bool
+    ) async -> NSImage? {
+        await Task.detached(priority: .utility) { [weak self] in
             guard let self, !self.isShuttingDown else { return nil }
             let process = Process()
             process.executableURL = adbURL
@@ -579,7 +622,13 @@ final class AndroidDeviceManager {
             do {
                 try process.run()
                 let timeoutWork = DispatchWorkItem {
-                    if process.isRunning { process.terminate() }
+                    if process.isRunning {
+                        process.terminate()
+                        let pid = process.processIdentifier
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                            if process.isRunning && pid > 0 { kill(pid, SIGKILL) }
+                        }
+                    }
                 }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.0, execute: timeoutWork)
                 let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
@@ -588,17 +637,7 @@ final class AndroidDeviceManager {
                 timeoutWork.cancel()
 
                 guard process.terminationStatus == 0, !data.isEmpty else { return nil }
-                guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-                ]
-                guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                    return nil
-                }
-                return NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+                return Self.decodeThumbnailImage(from: data, maxPixelSize: maxPixelSize, allowFullImageDecode: allowFullImageDecode)
             } catch {
                 return nil
             }
@@ -962,6 +1001,12 @@ final class AndroidDeviceManager {
                 let timeoutWork = DispatchWorkItem {
                     if process.isRunning {
                         process.terminate()
+                        let pid = process.processIdentifier
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                            if process.isRunning && pid > 0 {
+                                kill(pid, SIGKILL)
+                            }
+                        }
                     }
                 }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
@@ -1164,7 +1209,8 @@ final class AndroidDeviceManager {
             result.append(String(line[start..<idx]))
         }
 
-        while idx < end && (line[idx] == " " || line[idx] == "\t") {
+        // Advance past exactly one whitespace separator before the filename so leading spaces are preserved.
+        if idx < end && (line[idx] == " " || line[idx] == "\t") {
             idx = line.index(after: idx)
         }
         if idx < end {

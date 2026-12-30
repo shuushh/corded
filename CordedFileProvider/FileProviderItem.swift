@@ -7,6 +7,7 @@ enum CordedStatusNoteKind: String, Equatable, CaseIterable {
     case adbUnauthorized = "status-unauthorized"
     case iPhoneOpenApp = "status-iphone-open-app"
     case iPhoneLocked = "status-iphone-locked"
+    case iPhoneLoading = "status-iphone-loading"
     case iPhoneTruncated = "status-iphone-truncated"
 }
 
@@ -116,6 +117,8 @@ enum FileProviderStatusContent {
             return "Open Corded App to Browse iPhone.txt"
         case .iPhoneLocked:
             return "Unlock iPhone & Tap Trust.txt"
+        case .iPhoneLoading:
+            return "Loading iPhone Library….txt"
         case .iPhoneTruncated:
             return "Open Corded for Full iPhone Library.txt"
         }
@@ -178,6 +181,16 @@ enum FileProviderStatusContent {
 
             All transfers are strictly offline and read-only—originals stay untouched on your iPhone.
             """
+        case .iPhoneLoading:
+            return """
+            Corded — Loading iPhone Photo Library
+            =====================================
+
+            Your iPhone is unlocked and macOS is currently reading its USB photo catalog.
+            For large libraries (10,000+ photos), initial USB enumeration can take 10–20 seconds.
+
+            Finder will refresh automatically as soon as your Media folder is ready.
+            """
         case .iPhoneTruncated:
             let cap = SharedConstants.FinderCachePolicy.maxStandaloneIPhoneItems
             let totalLine = totalDeviceCount > cap
@@ -215,6 +228,8 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
     /// Strictly lazy on-demand materialization with automatic eviction eligibility (never eagerly cached).
     var contentPolicy: NSFileProviderContentPolicy { .downloadLazilyAndEvictOnRemoteUpdate }
 
+    private static let stableVirtualDate = Date(timeIntervalSince1970: 1_700_000_000)
+
     /// Root domain container
     init(rootVersionTag: String = "root-v8") {
         self.itemIdentifier = .rootContainer
@@ -222,8 +237,8 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         self.filename = SharedConstants.fileProviderDomainDisplayName
         self.contentType = .folder
         self.documentSize = nil
-        self.creationDate = Date()
-        self.contentModificationDate = Date()
+        self.creationDate = Self.stableVirtualDate
+        self.contentModificationDate = Self.stableVirtualDate
         self.capabilities = [.allowsReading, .allowsContentEnumerating]
         self.fileSystemFlags = [.userReadable, .userExecutable]
         self.itemVersion = NSFileProviderItemVersion(
@@ -241,8 +256,8 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         self.filename = FileProviderStatusContent.filename(for: kind)
         self.contentType = .plainText
         self.documentSize = NSNumber(value: textData.count)
-        self.creationDate = Date()
-        self.contentModificationDate = Date()
+        self.creationDate = Self.stableVirtualDate
+        self.contentModificationDate = Self.stableVirtualDate
         self.capabilities = [.allowsReading]
         self.fileSystemFlags = [.userReadable, .userWritable]
         let verTag = "\(kind.rawValue)-v8-\(totalDeviceCount)"
