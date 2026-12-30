@@ -3,11 +3,12 @@ import Foundation
 
 enum SharedConstants {
     static let appGroupIdentifier = "group.com.corded.app"
-    static let fileProviderDomainIdentifier = "com.corded.fileprovider.v7"
+    static let fileProviderDomainIdentifier = "com.corded.fileprovider.v8"
     static let legacyFileProviderDomainIdentifiers = [
         "com.corded.fileprovider.usb",
         "com.corded.fileprovider.v4",
-        "com.corded.fileprovider.v6"
+        "com.corded.fileprovider.v6",
+        "com.corded.fileprovider.v7"
     ]
     static let fileProviderDomainDisplayName = "Corded"
     static let catalogFilename = "catalog_snapshot.json"
@@ -217,7 +218,7 @@ enum SharedConstants {
         static let burstWindowSeconds: TimeInterval = 60.0
         static let maxFilesPerBurstWindow: Int = 12
         static let maxBytesPerBurstWindow: Int64 = 750 * 1024 * 1024
-        static let maxConcurrentFetches: Int = 3
+        static let maxConcurrentFetches: Int = 4
         static let bulkCooldownSeconds: TimeInterval = 15.0
 
         /// Automatic eviction policy: evict materialized items from Finder's hidden cache shortly after viewing/copying.

@@ -409,6 +409,11 @@ final class TransferCoordinator: ObservableObject {
                 self.mediaCacheByDevice[deviceID] = items
                 if self.selectedDeviceID == deviceID {
                     self.mediaItems = items
+                    if !items.isEmpty,
+                       let notice = self.bannerNotice,
+                       notice.hasPrefix("Could not open iPhone USB session") {
+                        self.bannerNotice = nil
+                    }
                 }
                 self.syncSharedCatalogToFinder()
             }
@@ -437,7 +442,12 @@ final class TransferCoordinator: ObservableObject {
 
         iPhoneManager.onSessionError = { [weak self] message in
             Task { @MainActor in
-                self?.bannerNotice = message
+                guard let self else { return }
+                if let message {
+                    self.bannerNotice = message
+                } else if self.bannerNotice?.hasPrefix("Could not open iPhone USB session") == true {
+                    self.bannerNotice = nil
+                }
             }
         }
 

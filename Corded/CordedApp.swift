@@ -18,10 +18,15 @@ final class CordedAppDelegate: NSObject, NSApplicationDelegate {
 struct CordedApp: App {
     @NSApplicationDelegateAdaptor(CordedAppDelegate.self) private var appDelegate
     @StateObject private var coordinator: TransferCoordinator
+    @StateObject private var systemAppearance = SystemAppearanceObserver()
     @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw: String = AppearanceMode.system.rawValue
 
     private var appearanceMode: AppearanceMode {
         AppearanceMode(rawValue: appearanceModeRaw) ?? .system
+    }
+
+    private var effectiveColorScheme: ColorScheme {
+        appearanceMode.resolvedColorScheme(systemIsDark: systemAppearance.isDark)
     }
 
     init() {
@@ -36,7 +41,7 @@ struct CordedApp: App {
         Window("Corded", id: "main") {
             ContentView(coordinator: coordinator)
                 .frame(minWidth: 740, minHeight: 540)
-                .preferredColorScheme(appearanceMode.preferredColorScheme)
+                .preferredColorScheme(effectiveColorScheme)
                 .onAppear {
                     AppearanceMode.applyAppKitAppearance(rawValue: appearanceModeRaw)
                 }
@@ -51,7 +56,7 @@ struct CordedApp: App {
 
         MenuBarExtra {
             MenuBarView(coordinator: coordinator)
-                .preferredColorScheme(appearanceMode.preferredColorScheme)
+                .preferredColorScheme(effectiveColorScheme)
         } label: {
             Label("Corded", systemImage: coordinator.progress.isTransferring
                   ? "arrow.down.circle.dotted"

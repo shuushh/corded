@@ -5,6 +5,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     let domain: NSFileProviderDomain
     private let client = FileProviderADBClient.shared
     private let downloadGuard = FinderDownloadGuard()
+    private let fetchConcurrencySemaphore = DispatchSemaphore(
+        value: SharedConstants.FinderCachePolicy.maxConcurrentFetches
+    )
     private let evictionScheduler: FinderEvictionScheduler
     private let bridgePollQueue = DispatchQueue(label: "com.corded.fileprovider.bridge-poll", qos: .userInitiated)
 
@@ -159,6 +162,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 // Path A: Pull on demand through active Corded.app bridge (works for ADB Turbo, MTP & iPhone)
                 if SharedConstants.isHostAppActiveMarkerPresent,
                    let rec = Self.findBridgeRecord(relativePath: norm, in: snapshot) {
+                    if progress.isCancelled {
+                        completionHandler(nil, nil, CocoaError(.userCancelled))
+                        return
+                    }
                     if let blockError = self.checkDownloadGuard(
                         itemIdentifier: itemIdentifier,
                         filename: rec.filename,
@@ -167,7 +174,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         completionHandler(nil, nil, blockError)
                         return
                     }
+                    guard self.acquireFetchSlot(progress: progress) else {
+                        self.downloadGuard.endFetch(
+                            itemIdentifier: itemIdentifier,
+                            fileSize: rec.fileSize,
+                            succeeded: false
+                        )
+                        completionHandler(nil, nil, CocoaError(.userCancelled))
+                        return
+                    }
                     self.fetchViaHostBridge(record: rec, progress: progress) { [weak self] url, item, error in
+                        self?.fetchConcurrencySemaphore.signal()
                         self?.downloadGuard.endFetch(
                             itemIdentifier: itemIdentifier,
                             fileSize: rec.fileSize,
@@ -186,6 +203,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
                 // Path B: Direct ADB pull when Corded.app is closed
                 if case let .authorized(serial, _) = self.client.detectStatus() {
+                    if progress.isCancelled {
+                        completionHandler(nil, nil, CocoaError(.userCancelled))
+                        return
+                    }
                     let remotePath = CordedItemID.remoteADBPath(for: norm)
                     guard let entry = self.client.statEntry(serial: serial, remotePath: remotePath, expectedDirectory: false) else {
                         completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
@@ -199,6 +220,15 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         completionHandler(nil, nil, blockError)
                         return
                     }
+                    guard self.acquireFetchSlot(progress: progress) else {
+                        self.downloadGuard.endFetch(
+                            itemIdentifier: itemIdentifier,
+                            fileSize: entry.fileSize,
+                            succeeded: false
+                        )
+                        completionHandler(nil, nil, CocoaError(.userCancelled))
+                        return
+                    }
                     let item = FileProviderItem(remoteEntry: entry)
                     self.client.pullFile(
                         serial: serial,
@@ -206,6 +236,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         expectedSize: entry.fileSize,
                         progress: progress
                     ) { [weak self] result in
+                        self?.fetchConcurrencySemaphore.signal()
                         switch result {
                         case .success(let localTempURL):
                             self?.downloadGuard.endFetch(
@@ -224,6 +255,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                                 fileSize: entry.fileSize,
                                 succeeded: false
                             )
+                            if (error as NSError).domain == NSCocoaErrorDomain &&
+                               (error as NSError).code == CocoaError.userCancelled.rawValue {
+                                completionHandler(nil, nil, CocoaError(.userCancelled))
+                                return
+                            }
                             let detail = error.localizedDescription
                             SharedConstants.postFinderGuardNotice("Finder could not download \"\(entry.name)\": \(detail)")
                             completionHandler(nil, nil, NSError(
@@ -288,13 +324,27 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         let deadline = Date().addingTimeInterval(120.0)
         let decoder = JSONDecoder()
         let timer = DispatchSource.makeTimerSource(queue: bridgePollQueue)
+        let finishLock = NSLock()
         var finished = false
 
         func finishOnce(_ url: URL?, _ item: NSFileProviderItem?, _ error: (any Error)?) {
-            guard !finished else { return }
-            finished = true
+            let shouldComplete: Bool = finishLock.withLock {
+                guard !finished else { return false }
+                finished = true
+                return true
+            }
+            guard shouldComplete else { return }
             timer.cancel()
+            progress.cancellationHandler = nil
             completionHandler(url, item, error)
+        }
+
+        progress.cancellationHandler = { [weak self] in
+            self?.bridgePollQueue.async {
+                try? FileManager.default.removeItem(at: reqURL)
+                try? FileManager.default.removeItem(at: respURL)
+                finishOnce(nil, nil, CocoaError(.userCancelled))
+            }
         }
 
         timer.schedule(deadline: .now() + 0.05, repeating: 0.12)
@@ -372,12 +422,29 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         }
     }
 
+    /// Waits for a concurrency slot in 100ms slices so cancelling in Finder breaks out immediately
+    /// instead of stalling or triggering a false bulk-download cooldown.
+    private func acquireFetchSlot(progress: Progress) -> Bool {
+        while !progress.isCancelled {
+            if fetchConcurrencySemaphore.wait(timeout: .now() + 0.1) == .success {
+                if progress.isCancelled {
+                    fetchConcurrencySemaphore.signal()
+                    return false
+                }
+                return true
+            }
+        }
+        return false
+    }
+
     // MARK: - Read-Only Safety Enforcement
 
+    /// Uses `NSCocoaErrorDomain` (`fileWriteVolumeReadOnly`) as required by Apple's FileProvider framework
+    /// (which rejects `NSPOSIXErrorDomain` with `[CRIT] Provider returned unsupported error`).
     private static var readOnlyError: NSError {
         NSError(
-            domain: NSPOSIXErrorDomain,
-            code: Int(EROFS),
+            domain: NSCocoaErrorDomain,
+            code: CocoaError.fileWriteVolumeReadOnly.rawValue,
             userInfo: [
                 NSLocalizedDescriptionKey: "Corded phone folders are read-only. Copy files to your Mac to edit or delete them."
             ]
@@ -408,6 +475,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, (any Error)?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        // If macOS/Finder only touched benign local metadata (e.g. lastUsedDate, xattrs, tags)
+        // during a read/Quick Look/copy, acknowledge cleanly without rejecting so FPFS never pins
+        // the item or its parent folder in a stuck `throttling` conflict state.
+        let mutatesFileOrStructure =
+            changedFields.contains(.contents) ||
+            changedFields.contains(.filename) ||
+            changedFields.contains(.parentItemIdentifier)
+        if !mutatesFileOrStructure {
+            completionHandler(item, [], false, nil)
+            progress.completedUnitCount = 1
+            return progress
+        }
         completionHandler(nil, [], false, Self.readOnlyError)
         progress.completedUnitCount = 1
         return progress
@@ -507,11 +586,12 @@ private final class FinderDownloadGuard {
             let recentCount = recentFetches.count
             let recentByteTotal = recentFetches.reduce(Int64(0)) { $0 + $1.bytes }
 
-            let tooManySimultaneous = activeCount >= SharedConstants.FinderCachePolicy.maxConcurrentFetches
+            // Concurrency is queued cleanly via `fetchConcurrencySemaphore`; only trip the bulk
+            // storage-protection circuit breaker when actual file count or byte volume exceeds limits.
             let tooManyFilesInBurst = (recentCount + activeCount) >= SharedConstants.FinderCachePolicy.maxFilesPerBurstWindow
             let tooManyBytesInBurst = (recentByteTotal + activeBytes + safeBytes) > SharedConstants.FinderCachePolicy.maxBytesPerBurstWindow
 
-            if tooManySimultaneous || tooManyFilesInBurst || tooManyBytesInBurst {
+            if tooManyFilesInBurst || tooManyBytesInBurst {
                 bulkCooldownUntil = now.addingTimeInterval(SharedConstants.FinderCachePolicy.bulkCooldownSeconds)
                 return .blockedBulkDownload(
                     "Blocked bulk Finder download to protect your Mac's disk space. Open the Corded app to copy whole folders (like Camera) directly without filling Finder's hidden cache."

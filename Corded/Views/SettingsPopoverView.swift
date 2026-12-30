@@ -12,7 +12,6 @@ struct SettingsPopoverView: View {
             get: { AppearanceMode(rawValue: appearanceModeRaw) ?? .system },
             set: { newMode in
                 appearanceModeRaw = newMode.rawValue
-                AppearanceMode.applyAppKitAppearance(rawValue: newMode.rawValue)
             }
         )
     }

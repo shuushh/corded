@@ -36,7 +36,7 @@ final class IPhoneDeviceManager: NSObject {
     var onThumbnailReceived: ((String, NSImage) -> Void)?
     var onThumbnailFailed: ((String) -> Void)?
     var onCatalogLoadingChanged: ((String, Bool) -> Void)?
-    var onSessionError: ((String) -> Void)?
+    var onSessionError: ((String?) -> Void)?
 
     private struct PendingICDownload {
         let deviceID: String
@@ -551,9 +551,16 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
         if let error {
             loadingCatalogDeviceIDs.remove(devID)
             onCatalogLoadingChanged?(devID, false)
-            onSessionError?("Could not open iPhone USB session: \(error.localizedDescription)")
-        } else if let files = camera.mediaFiles, !files.isEmpty {
-            ingestCameraItems(files, for: camera)
+            // Don't show a scary session-error toast when the iPhone is simply passcode-locked
+            // (the dedicated Unlock/Trust pill & empty state already guide the user).
+            if !camera.isAccessRestrictedAppleDevice {
+                onSessionError?("Could not open iPhone USB session: \(error.localizedDescription)")
+            }
+        } else {
+            onSessionError?(nil)
+            if let files = camera.mediaFiles, !files.isEmpty {
+                ingestCameraItems(files, for: camera)
+            }
         }
         notifyDevicesChanged()
     }
@@ -627,6 +634,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
     func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {
         let devID = deviceIdentifier(for: device)
         lockedStateByDeviceID[devID] = false
+        onSessionError?(nil)
         if let camera = device as? ICCameraDevice {
             if let files = camera.mediaFiles, !files.isEmpty {
                 ingestCameraItems(files, for: camera)

@@ -188,7 +188,7 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         self.documentSize = NSNumber(value: textData.count)
         self.creationDate = Date()
         self.contentModificationDate = Date()
-        self.capabilities = [.allowsReading, .allowsWriting]
+        self.capabilities = [.allowsReading]
         self.fileSystemFlags = [.userReadable, .userWritable]
         let verTag = isUnauthorized ? "unauth-v7" : "disc-v7"
         self.itemVersion = NSFileProviderItemVersion(
@@ -255,7 +255,7 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         // Keep files unlocked (`userWritable` + `.allowsWriting`) so copies dragged out to
         // ~/Downloads or Desktop are normal unlocked Mac files (no BSD `uchg` Locked flag),
         // while still disallowing delete/rename/reparent and rejecting all writes in `modifyItem`.
-        self.capabilities = [.allowsReading, .allowsWriting]
+        self.capabilities = [.allowsReading]
         self.fileSystemFlags = [.userReadable, .userWritable]
         let ver = "v7-\(fileSize)-\(Int(modificationDate.timeIntervalSince1970))"
         self.itemVersion = NSFileProviderItemVersion(

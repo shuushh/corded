@@ -131,6 +131,38 @@ struct WindowHeaderInteractionView: NSViewRepresentable {
     }
 }
 
+/// Observes macOS's live system interface style (`AppleInterfaceStyle`) so switching back to `.system`
+/// transitions SwiftUI cleanly without hitting macOS's `.preferredColorScheme(nil)` stale-cache glitch.
+@MainActor
+final class SystemAppearanceObserver: ObservableObject {
+    @Published private(set) var isDark: Bool
+
+    private var observer: NSObjectProtocol?
+
+    init() {
+        self.isDark = Self.readSystemIsDark()
+        observer = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.isDark = Self.readSystemIsDark()
+            }
+        }
+    }
+
+    deinit {
+        if let observer {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+    }
+
+    private static func readSystemIsDark() -> Bool {
+        UserDefaults.standard.string(forKey: "AppleInterfaceStyle")?.caseInsensitiveCompare("Dark") == .orderedSame
+    }
+}
+
 /// User-selectable appearance preference stored via `@AppStorage("appearanceMode")`.
 enum AppearanceMode: String, CaseIterable, Identifiable {
     case system
@@ -157,6 +189,16 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Returns a concrete `ColorScheme` (resolving `.system` against live macOS appearance)
+    /// so `.dark` → `.system` never gets stuck in macOS SwiftUI's `.preferredColorScheme(nil)` cache.
+    func resolvedColorScheme(systemIsDark: Bool) -> ColorScheme {
+        switch self {
+        case .system: return systemIsDark ? .dark : .light
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
     var nsAppearance: NSAppearance? {
         switch self {
         case .system: return nil
@@ -168,7 +210,11 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
     @MainActor
     static func applyAppKitAppearance(rawValue: String) {
         let mode = AppearanceMode(rawValue: rawValue) ?? .system
-        NSApp?.appearance = mode.nsAppearance
+        let target = mode.nsAppearance
+        NSApp?.appearance = target
+        for window in NSApp?.windows ?? [] {
+            window.appearance = target
+        }
     }
 }
 
