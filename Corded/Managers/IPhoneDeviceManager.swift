@@ -49,6 +49,8 @@ final class IPhoneDeviceManager: NSObject {
     private var activeDownload: PendingICDownload?
     private var queuedDownloads: [PendingICDownload] = []
     private var isBrowsing = false
+    private var pendingIngestByDeviceID: [String: (camera: ICCameraDevice, items: [ICCameraItem])] = [:]
+    private var pendingIngestWorkByDeviceID: [String: DispatchWorkItem] = [:]
 
     override init() {
         super.init()
@@ -109,7 +111,47 @@ final class IPhoneDeviceManager: NSObject {
         }
     }
 
+    private func cancelPendingIngest(forDeviceID deviceID: String? = nil) {
+        if let deviceID {
+            pendingIngestWorkByDeviceID.removeValue(forKey: deviceID)?.cancel()
+            pendingIngestByDeviceID.removeValue(forKey: deviceID)
+        } else {
+            for work in pendingIngestWorkByDeviceID.values {
+                work.cancel()
+            }
+            pendingIngestWorkByDeviceID.removeAll()
+            pendingIngestByDeviceID.removeAll()
+        }
+    }
+
+    private func enqueueCameraItems(_ items: [ICCameraItem], for camera: ICCameraDevice) {
+        guard !items.isEmpty else { return }
+        let devID = deviceIdentifier(for: camera)
+        // Flush the very first batch immediately so photos appear right away on connect
+        if mediaByDeviceID[devID]?.isEmpty ?? true {
+            ingestCameraItems(items, for: camera)
+            return
+        }
+        if var existing = pendingIngestByDeviceID[devID] {
+            existing.items.append(contentsOf: items)
+            pendingIngestByDeviceID[devID] = existing
+        } else {
+            pendingIngestByDeviceID[devID] = (camera: camera, items: items)
+        }
+        if pendingIngestWorkByDeviceID[devID] == nil {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingIngestWorkByDeviceID.removeValue(forKey: devID)
+                guard let pending = self.pendingIngestByDeviceID.removeValue(forKey: devID) else { return }
+                self.ingestCameraItems(pending.items, for: pending.camera)
+            }
+            pendingIngestWorkByDeviceID[devID] = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: work)
+        }
+    }
+
     private func clearDisconnectedCamerasWithoutStoppingBrowser() {
+        cancelPendingIngest()
         failPendingDownloads(forDeviceID: nil, error: IPhoneTransferError.deviceNotConnected)
         for camera in camerasByID.values {
             camera.requestCloseSession()
@@ -145,6 +187,7 @@ final class IPhoneDeviceManager: NSObject {
     }
 
     func stop() {
+        cancelPendingIngest()
         failPendingDownloads(forDeviceID: nil, error: IPhoneTransferError.deviceNotConnected)
         guard isBrowsing || !camerasByID.isEmpty else { return }
         for camera in camerasByID.values {
@@ -240,10 +283,13 @@ final class IPhoneDeviceManager: NSObject {
         if isCancelled?() == true {
             throw CocoaError(.userCancelled)
         }
-        guard let camera = camerasByID[item.deviceID] else {
+        let (camera, file): (ICCameraDevice?, ICCameraFile?) = await MainActor.run {
+            (self.camerasByID[item.deviceID], self.cameraFilesByID[item.deviceID]?[item.id])
+        }
+        guard let camera else {
             throw IPhoneTransferError.deviceNotConnected
         }
-        guard let file = cameraFilesByID[item.deviceID]?[item.id] else {
+        guard let file else {
             throw IPhoneTransferError.fileNotFound
         }
 
@@ -538,6 +584,7 @@ extension IPhoneDeviceManager: ICDeviceBrowserDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let devID = self.deviceIdentifier(for: device)
+            self.cancelPendingIngest(forDeviceID: devID)
             self.camerasByID.removeValue(forKey: devID)
             self.cameraFilesByID.removeValue(forKey: devID)
             self.mediaByDeviceID.removeValue(forKey: devID)
@@ -559,6 +606,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let devID = self.deviceIdentifier(for: device)
+            self.cancelPendingIngest(forDeviceID: devID)
             self.camerasByID.removeValue(forKey: devID)
             self.cameraFilesByID.removeValue(forKey: devID)
             self.mediaByDeviceID.removeValue(forKey: devID)
@@ -629,6 +677,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let devID = self.deviceIdentifier(for: device)
+            self.cancelPendingIngest(forDeviceID: devID)
             self.lockedStateByDeviceID[devID] = device.isAccessRestrictedAppleDevice
             self.catalogReadyDeviceIDs.insert(devID)
             self.loadingCatalogDeviceIDs.remove(devID)
@@ -642,7 +691,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
 
     func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {
         DispatchQueue.main.async { [weak self] in
-            self?.ingestCameraItems(items, for: camera)
+            self?.enqueueCameraItems(items, for: camera)
         }
     }
 
@@ -650,6 +699,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let devID = self.deviceIdentifier(for: camera)
+            self.cancelPendingIngest(forDeviceID: devID)
             guard let files = camera.mediaFiles else { return }
             self.cameraFilesByID[devID] = [:]
             self.mediaByDeviceID[devID] = []

@@ -150,6 +150,11 @@ final class TransferCoordinator: ObservableObject {
         }
     }
 
+    private final class CatalogSyncState: @unchecked Sendable {
+        var lastSyncedFingerprint: String = ""
+        var lastSignaledFolderIDs: Set<String> = []
+    }
+
     private var deviceRefreshTask: Task<Void, Never>?
     private var hostHeartbeatTask: Task<Void, Never>?
     private var finderRequestTask: Task<Void, Never>?
@@ -162,8 +167,7 @@ final class TransferCoordinator: ObservableObject {
     private var hasShutDown = false
     private let heartbeatGate = HostHeartbeatGate()
     private var securityScopedDestination: URL?
-    private var lastSyncedCatalogFingerprint: String = ""
-    private var lastSignaledFinderFolderIDs: Set<String> = []
+    private let catalogSyncState = CatalogSyncState()
     private var thumbnailOrder: [String] = []
     private static let maxCachedThumbnails = 400
     private var inFlightThumbnailIDs: Set<String> = []
@@ -403,8 +407,17 @@ final class TransferCoordinator: ObservableObject {
     }
 
     func areAllSelected(_ items: [MediaItem]) -> Bool {
-        let ids = Set(items.map(\.id))
-        return !ids.isEmpty && ids.isSubset(of: selectedItemIDs)
+        guard !items.isEmpty, !selectedItemIDs.isEmpty else { return false }
+        return items.allSatisfy { selectedItemIDs.contains($0.id) }
+    }
+
+    func selectedCount(in items: [MediaItem]) -> Int {
+        guard !items.isEmpty, !selectedItemIDs.isEmpty else { return 0 }
+        var count = 0
+        for item in items where selectedItemIDs.contains(item.id) {
+            count += 1
+        }
+        return count
     }
 
     func toggleSelection(for daySection: TimelineDaySection) {
@@ -1849,7 +1862,7 @@ final class TransferCoordinator: ObservableObject {
         return mediaItems.first(where: { $0.id == id })
     }
 
-    private func relativeFolderPath(for item: MediaItem) -> String {
+    private nonisolated static func relativeFolderPath(for item: MediaItem) -> String {
         if let remotePath = item.remotePath {
             var dir = (remotePath as NSString).deletingLastPathComponent
             if dir.hasPrefix("/sdcard/") {
@@ -1867,88 +1880,103 @@ final class TransferCoordinator: ObservableObject {
     }
 
     private func syncSharedCatalogToFinder() {
-        let summaries = devices.map { device in
-            SharedDeviceSummary(
-                id: device.id,
-                name: device.name,
-                model: device.model,
-                kind: device.kind,
-                transport: device.transport,
-                itemCount: mediaCacheByDevice[device.id]?.count ?? 0
-            )
-        }
-
-        let multiDevice = devices.count > 1
-        var sharedMedia: [SharedMediaRecord] = []
-        for device in devices {
-            let items = mediaCacheByDevice[device.id] ?? []
-            let devicePrefix = multiDevice ? SafeFileTransfer.sanitizeFilename(device.name) : nil
-            for item in items {
-                let baseFolder = relativeFolderPath(for: item)
-                let finalFolder = devicePrefix.map { "\($0)/\(baseFolder)" } ?? baseFolder
-                sharedMedia.append(SharedMediaRecord(
-                    id: item.id,
-                    deviceID: item.deviceID,
-                    filename: item.sanitizedFilename,
-                    kind: item.kind,
-                    fileSize: item.fileSize,
-                    creationDate: item.creationDate,
-                    localRelativePath: nil,
-                    folderPath: finalFolder
-                ))
-            }
-        }
-
-        var fpHasher = SHA256()
-        for summary in summaries {
-            fpHasher.update(data: Data("\(summary.id):\(summary.kind.rawValue):\(summary.itemCount):\(summary.transport.rawValue)\n".utf8))
-        }
-        fpHasher.update(data: Data("unauth=\(adbState.isUnauthorized)|dest=\(destinationURL.lastPathComponent)\n".utf8))
-        for rec in sharedMedia {
-            fpHasher.update(data: Data("\(rec.id)|\(rec.folderPath)|\(rec.fileSize)\n".utf8))
-        }
-        let fingerprint = fpHasher.finalize().map { String(format: "%02x", $0) }.joined()
-
-        guard fingerprint != lastSyncedCatalogFingerprint else { return }
-        lastSyncedCatalogFingerprint = fingerprint
-
-        let snapshot = SharedCatalogSnapshot(
-            updatedAt: Date(),
-            destinationFolderName: destinationURL.lastPathComponent,
-            devices: summaries,
-            mediaItems: sharedMedia,
-            importedItems: importedRecords,
-            hostAppActive: true,
-            adbUnauthorized: adbState.isUnauthorized
-        )
-        // Compute folder IDs from the in-memory array and write JSON off @MainActor so 50K libraries never stutter UI
-        var currentFolderIDs = Set<String>()
-        for rec in sharedMedia {
-            let folder = SharedCatalogStore.normalizeFolderPath(rec.folderPath)
-            guard !folder.isEmpty else { continue }
-            let parts = folder.split(separator: "/").map(String.init)
-            var current = ""
-            for part in parts {
-                current = current.isEmpty ? part : "\(current)/\(part)"
-                let b64 = Data(current.utf8).base64EncodedString()
-                    .replacingOccurrences(of: "+", with: "-")
-                    .replacingOccurrences(of: "/", with: "_")
-                    .replacingOccurrences(of: "=", with: "")
-                currentFolderIDs.insert("dir:\(b64)")
-            }
-        }
-        let allToSignal = currentFolderIDs.union(lastSignaledFinderFolderIDs)
-        lastSignaledFinderFolderIDs = currentFolderIDs
+        // Capture lightweight copy-on-write value snapshots on @MainActor, then build records,
+        // SHA-256 fingerprint, folder IDs, and JSON file on the serial `catalogWriteQueue`
+        // so 50K+ libraries never stall the UI.
+        let devicesSnapshot = devices
+        let mediaCacheSnapshot = mediaCacheByDevice
+        let importedSnapshot = importedRecords
+        let destFolderName = destinationURL.lastPathComponent
+        let isADBUnauthorized = adbState.isUnauthorized
+        let syncState = catalogSyncState
 
         catalogWriteQueue.async {
+            let summaries = devicesSnapshot.map { device in
+                SharedDeviceSummary(
+                    id: device.id,
+                    name: device.name,
+                    model: device.model,
+                    kind: device.kind,
+                    transport: device.transport,
+                    itemCount: mediaCacheSnapshot[device.id]?.count ?? 0
+                )
+            }
+
+            let multiDevice = devicesSnapshot.count > 1
+            var sharedMedia: [SharedMediaRecord] = []
+            let totalCount = devicesSnapshot.reduce(0) { $0 + (mediaCacheSnapshot[$1.id]?.count ?? 0) }
+            sharedMedia.reserveCapacity(totalCount)
+
+            for device in devicesSnapshot {
+                let items = mediaCacheSnapshot[device.id] ?? []
+                let devicePrefix = multiDevice ? SafeFileTransfer.sanitizeFilename(device.name) : nil
+                for item in items {
+                    let baseFolder = Self.relativeFolderPath(for: item)
+                    let finalFolder = devicePrefix.map { "\($0)/\(baseFolder)" } ?? baseFolder
+                    sharedMedia.append(SharedMediaRecord(
+                        id: item.id,
+                        deviceID: item.deviceID,
+                        filename: item.sanitizedFilename,
+                        kind: item.kind,
+                        fileSize: item.fileSize,
+                        creationDate: item.creationDate,
+                        localRelativePath: nil,
+                        folderPath: finalFolder
+                    ))
+                }
+            }
+
+            var fpHasher = SHA256()
+            for summary in summaries {
+                fpHasher.update(data: Data("\(summary.id):\(summary.kind.rawValue):\(summary.itemCount):\(summary.transport.rawValue)\n".utf8))
+            }
+            fpHasher.update(data: Data("unauth=\(isADBUnauthorized)|dest=\(destFolderName)\n".utf8))
+            for rec in sharedMedia {
+                fpHasher.update(data: Data("\(rec.id)|\(rec.folderPath)|\(rec.fileSize)\n".utf8))
+            }
+            let fingerprint = fpHasher.finalize().map { String(format: "%02x", $0) }.joined()
+
+            guard fingerprint != syncState.lastSyncedFingerprint else { return }
+            syncState.lastSyncedFingerprint = fingerprint
+
+            let snapshot = SharedCatalogSnapshot(
+                updatedAt: Date(),
+                destinationFolderName: destFolderName,
+                devices: summaries,
+                mediaItems: sharedMedia,
+                importedItems: importedSnapshot,
+                hostAppActive: true,
+                adbUnauthorized: isADBUnauthorized
+            )
+
+            var currentFolderIDs = Set<String>()
+            for rec in sharedMedia {
+                let folder = SharedCatalogStore.normalizeFolderPath(rec.folderPath)
+                guard !folder.isEmpty else { continue }
+                let parts = folder.split(separator: "/").map(String.init)
+                var current = ""
+                for part in parts {
+                    current = current.isEmpty ? part : "\(current)/\(part)"
+                    let b64 = Data(current.utf8).base64EncodedString()
+                        .replacingOccurrences(of: "+", with: "-")
+                        .replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: "=", with: "")
+                    currentFolderIDs.insert("dir:\(b64)")
+                }
+            }
+            let allToSignal = currentFolderIDs.union(syncState.lastSignaledFolderIDs)
+            syncState.lastSignaledFolderIDs = currentFolderIDs
+
             SharedCatalogStore.save(snapshot)
             Self.signalFinderDomain(folderIDs: allToSignal)
         }
     }
 
     private func signalFinderDomainRefresh() {
-        let folderIDs = lastSignaledFinderFolderIDs
-        Self.signalFinderDomain(folderIDs: folderIDs)
+        let syncState = catalogSyncState
+        catalogWriteQueue.async {
+            Self.signalFinderDomain(folderIDs: syncState.lastSignaledFolderIDs)
+        }
     }
 
     private nonisolated static func signalFinderDomain(folderIDs: Set<String>) {

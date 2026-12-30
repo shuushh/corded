@@ -7,6 +7,9 @@ struct ContentView: View {
 
     @State private var isSearchExpanded = false
     @State private var showSettingsPopover = false
+    @State private var expandedYears: Set<Int> = []
+    @State private var expandedMonths: Set<String> = []
+    @State private var seededAccordionDeviceID: String?
     @Environment(\.colorScheme) private var scheme
 
     private let gridColumns = [
@@ -62,6 +65,56 @@ struct ContentView: View {
                 .animation(.snappy(duration: 0.22), value: coordinator.bannerNotice)
             }
             .frame(width: windowGeo.size.width, height: windowGeo.size.height)
+            .onAppear {
+                seedDefaultAccordionIfNeeded()
+            }
+            .onChange(of: coordinator.selectedDeviceID) { _, _ in
+                seededAccordionDeviceID = nil
+                expandedYears.removeAll()
+                expandedMonths.removeAll()
+                seedDefaultAccordionIfNeeded()
+            }
+            .onChange(of: coordinator.yearGroups.map(\.id)) { _, _ in
+                seedDefaultAccordionIfNeeded()
+            }
+            .onChange(of: coordinator.groupingMode) { _, _ in
+                seedDefaultAccordionIfNeeded()
+            }
+        }
+    }
+
+    private func seedDefaultAccordionIfNeeded() {
+        guard coordinator.groupingMode != .none,
+              !coordinator.yearGroups.isEmpty else { return }
+        let currentDeviceKey = coordinator.selectedDeviceID ?? "__default__"
+        guard seededAccordionDeviceID != currentDeviceKey else { return }
+        guard let newestYear = coordinator.yearGroups.max(by: { $0.year < $1.year }) else { return }
+        seededAccordionDeviceID = currentDeviceKey
+        expandedYears = [newestYear.year]
+        if let newestMonth = newestYear.months.max(by: { $0.date < $1.date }) {
+            expandedMonths = [newestMonth.id]
+        } else {
+            expandedMonths = []
+        }
+    }
+
+    private func toggleYearExpanded(_ year: Int) {
+        withAnimation(.snappy(duration: 0.2)) {
+            if expandedYears.contains(year) {
+                expandedYears.remove(year)
+            } else {
+                expandedYears.insert(year)
+            }
+        }
+    }
+
+    private func toggleMonthExpanded(_ monthID: String) {
+        withAnimation(.snappy(duration: 0.2)) {
+            if expandedMonths.contains(monthID) {
+                expandedMonths.remove(monthID)
+            } else {
+                expandedMonths.insert(monthID)
+            }
         }
     }
 
@@ -88,33 +141,47 @@ struct ContentView: View {
                 case .yearAndMonth:
                     LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                         ForEach(coordinator.yearGroups) { yearGroup in
-                            yearBannerHeader(for: yearGroup, isPrimaryHeader: false)
-                                .padding(.horizontal, 24)
-                                .padding(.top, yearGroup.id == coordinator.yearGroups.first?.id ? 20 : 28)
-                                .padding(.bottom, 8)
+                            let isYearExpanded = expandedYears.contains(yearGroup.year)
+                            yearBannerHeader(
+                                for: yearGroup,
+                                isPrimaryHeader: false,
+                                isExpanded: isYearExpanded,
+                                onToggleExpand: { toggleYearExpanded(yearGroup.year) }
+                            )
+                            .padding(.horizontal, 24)
+                            .padding(.top, yearGroup.id == coordinator.yearGroups.first?.id ? 20 : 22)
+                            .padding(.bottom, 8)
 
-                            ForEach(yearGroup.months) { monthSection in
-                                Section {
-                                    if coordinator.subdivideByDay && !monthSection.days.isEmpty {
-                                        LazyVStack(alignment: .leading, spacing: 18, pinnedViews: []) {
-                                            ForEach(monthSection.days) { daySection in
-                                                VStack(alignment: .leading, spacing: 9) {
-                                                    daySubHeader(for: daySection)
-                                                    mediaItemsCollection(daySection.items)
+                            if isYearExpanded {
+                                ForEach(yearGroup.months) { monthSection in
+                                    let isMonthExpanded = expandedMonths.contains(monthSection.id)
+                                    Section {
+                                        if isMonthExpanded {
+                                            if coordinator.subdivideByDay && !monthSection.days.isEmpty {
+                                                LazyVStack(alignment: .leading, spacing: 18, pinnedViews: []) {
+                                                    ForEach(monthSection.days) { daySection in
+                                                        VStack(alignment: .leading, spacing: 9) {
+                                                            daySubHeader(for: daySection)
+                                                            mediaItemsCollection(daySection.items)
+                                                        }
+                                                    }
                                                 }
+                                                .padding(.horizontal, 24)
+                                                .padding(.top, 8)
+                                                .padding(.bottom, 22)
+                                            } else {
+                                                mediaItemsCollection(monthSection.items)
+                                                    .padding(.horizontal, 24)
+                                                    .padding(.top, 8)
+                                                    .padding(.bottom, 22)
                                             }
                                         }
-                                        .padding(.horizontal, 24)
-                                        .padding(.top, 8)
-                                        .padding(.bottom, 22)
-                                    } else {
-                                        mediaItemsCollection(monthSection.items)
-                                            .padding(.horizontal, 24)
-                                            .padding(.top, 8)
-                                            .padding(.bottom, 22)
-                                    }
-                                } header: {
-                                    monthHeader(for: monthSection)
+                                    } header: {
+                                        monthHeader(
+                                            for: monthSection,
+                                            isExpanded: isMonthExpanded,
+                                            onToggleExpand: { toggleMonthExpanded(monthSection.id) }
+                                        )
                                         .padding(.horizontal, 24)
                                         .padding(.vertical, 8)
                                         .background {
@@ -125,6 +192,7 @@ struct ContentView: View {
                                                         .frame(height: 0.5)
                                                 }
                                         }
+                                    }
                                 }
                             }
                         }
@@ -132,11 +200,19 @@ struct ContentView: View {
                     .padding(.bottom, 12)
 
                 case .yearOnly:
-                    LazyVStack(alignment: .leading, spacing: 28, pinnedViews: []) {
+                    LazyVStack(alignment: .leading, spacing: 20, pinnedViews: []) {
                         ForEach(coordinator.yearGroups) { yearGroup in
+                            let isYearExpanded = expandedYears.contains(yearGroup.year)
                             VStack(alignment: .leading, spacing: 12) {
-                                yearBannerHeader(for: yearGroup, isPrimaryHeader: true)
-                                mediaItemsCollection(yearGroup.items)
+                                yearBannerHeader(
+                                    for: yearGroup,
+                                    isPrimaryHeader: true,
+                                    isExpanded: isYearExpanded,
+                                    onToggleExpand: { toggleYearExpanded(yearGroup.year) }
+                                )
+                                if isYearExpanded {
+                                    mediaItemsCollection(yearGroup.items)
+                                }
                             }
                         }
                     }
@@ -154,50 +230,84 @@ struct ContentView: View {
         }
     }
 
-    private func yearBannerHeader(for yearGroup: YearTimelineGroup, isPrimaryHeader: Bool) -> some View {
-        let allSelected = coordinator.isYearFullySelected(yearGroup)
+    private func yearBannerHeader(
+        for yearGroup: YearTimelineGroup,
+        isPrimaryHeader: Bool,
+        isExpanded: Bool,
+        onToggleExpand: @escaping () -> Void
+    ) -> some View {
+        let selectedInGroup = coordinator.selectedCount(in: yearGroup.items)
+        let allSelected = !yearGroup.items.isEmpty && selectedInGroup == yearGroup.items.count
+        let partiallySelected = selectedInGroup > 0 && !allSelected
+
         return HStack(alignment: .center, spacing: 9) {
-            Text(yearGroup.title)
-                .font(.system(size: isPrimaryHeader ? 18 : 20, weight: .bold).monospacedDigit())
-                .foregroundStyle(.primary)
+            Button(action: onToggleExpand) {
+                HStack(alignment: .center, spacing: 9) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 14, height: 14)
 
-            Text("•")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(.tertiary)
+                    Text(yearGroup.title)
+                        .font(.system(size: isPrimaryHeader ? 18 : 20, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.primary)
 
-            Text("\(yearGroup.items.count) \(yearGroup.items.count == 1 ? "item" : "items")")
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
+                    Text("•")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.tertiary)
 
-            Text("•")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(.tertiary)
+                    Text("\(yearGroup.items.count) \(yearGroup.items.count == 1 ? "item" : "items")")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
 
-            Text(yearGroup.formattedTotalSize)
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
+                    Text("•")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.tertiary)
 
-            Spacer()
+                    Text(yearGroup.formattedTotalSize)
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isExpanded ? "Collapse \(yearGroup.title)" : "Expand \(yearGroup.title)")
 
             Button {
                 coordinator.toggleSelection(for: yearGroup)
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: allSelected ? "checkmark.circle.fill" : "calendar")
+                    Image(systemName: allSelected ? "checkmark.circle.fill" : (partiallySelected ? "minus.circle.fill" : "calendar"))
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text(allSelected ? "Deselect \(yearGroup.title)" : "Select \(yearGroup.title)")
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    Text(
+                        allSelected
+                            ? "Deselect \(yearGroup.title)"
+                            : (partiallySelected
+                               ? "Select \(yearGroup.title) (\(selectedInGroup)/\(yearGroup.items.count))"
+                               : "Select \(yearGroup.title)")
+                    )
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                 }
-                .foregroundStyle(allSelected ? PDTheme.selectionRing : Color.primary.opacity(0.85))
+                .foregroundStyle((allSelected || partiallySelected) ? PDTheme.selectionRing : Color.primary.opacity(0.85))
                 .padding(.horizontal, 11)
                 .padding(.vertical, 4.5)
                 .background(
                     Capsule()
-                        .fill(allSelected ? PDTheme.selectionRing.opacity(0.16) : PDTheme.pillSurface(scheme))
+                        .fill(
+                            allSelected
+                                ? PDTheme.selectionRing.opacity(0.16)
+                                : (partiallySelected ? PDTheme.selectionRing.opacity(0.10) : PDTheme.pillSurface(scheme))
+                        )
                 )
                 .overlay(
                     Capsule()
-                        .strokeBorder(allSelected ? PDTheme.selectionRing.opacity(0.42) : PDTheme.hairline(scheme), lineWidth: 0.75)
+                        .strokeBorder(
+                            (allSelected || partiallySelected) ? PDTheme.selectionRing.opacity(0.42) : PDTheme.hairline(scheme),
+                            lineWidth: 0.75
+                        )
                 )
             }
             .buttonStyle(.plain)
@@ -247,53 +357,87 @@ struct ContentView: View {
         }
     }
 
-    private func monthHeader(for section: TimelineSection) -> some View {
-        let allSelected = coordinator.isSectionFullySelected(section)
-        return HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(section.title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.primary)
+    private func monthHeader(
+        for section: TimelineSection,
+        isExpanded: Bool,
+        onToggleExpand: @escaping () -> Void
+    ) -> some View {
+        let selectedInSection = coordinator.selectedCount(in: section.items)
+        let allSelected = !section.items.isEmpty && selectedInSection == section.items.count
+        let partiallySelected = selectedInSection > 0 && !allSelected
 
-            Text("•")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(.tertiary)
+        return HStack(alignment: .center, spacing: 8) {
+            Button(action: onToggleExpand) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12, height: 12)
 
-            Text("\(section.items.count) \(section.items.count == 1 ? "item" : "items")")
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
+                    Text(section.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
 
-            Text("•")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(.tertiary)
+                    Text("•")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.tertiary)
 
-            Text(section.formattedTotalSize)
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
+                    Text("\(section.items.count) \(section.items.count == 1 ? "item" : "items")")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
 
-            Spacer()
+                    Text("•")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.tertiary)
+
+                    Text(section.formattedTotalSize)
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isExpanded ? "Collapse \(section.title)" : "Expand \(section.title)")
 
             Button {
                 coordinator.toggleSelection(for: section)
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: allSelected ? "checkmark.circle.fill" : "circle.dashed")
+                    Image(systemName: allSelected ? "checkmark.circle.fill" : (partiallySelected ? "minus.circle.fill" : "circle.dashed"))
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text(allSelected ? "Deselect Month" : "Select Month")
-                        .font(.system(size: 11, weight: .medium))
+                    Text(
+                        allSelected
+                            ? "Deselect Month"
+                            : (partiallySelected
+                               ? "Select Month (\(selectedInSection)/\(section.items.count))"
+                               : "Select Month")
+                    )
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
                 }
-                .foregroundStyle(allSelected ? PDTheme.selectionRing : Color.secondary)
+                .foregroundStyle((allSelected || partiallySelected) ? PDTheme.selectionRing : Color.secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
                     Capsule()
-                        .fill(allSelected ? PDTheme.selectionRing.opacity(0.14) : PDTheme.pillSurface(scheme))
+                        .fill(
+                            allSelected
+                                ? PDTheme.selectionRing.opacity(0.14)
+                                : (partiallySelected ? PDTheme.selectionRing.opacity(0.09) : PDTheme.pillSurface(scheme))
+                        )
                 )
                 .overlay(
                     Capsule()
-                        .strokeBorder(allSelected ? PDTheme.selectionRing.opacity(0.35) : PDTheme.hairline(scheme), lineWidth: 0.75)
+                        .strokeBorder(
+                            (allSelected || partiallySelected) ? PDTheme.selectionRing.opacity(0.35) : PDTheme.hairline(scheme),
+                            lineWidth: 0.75
+                        )
                 )
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help(allSelected ? "Deselect all files from \(section.title)" : "Select all files from \(section.title) to copy to Mac")
         }
     }

@@ -136,6 +136,12 @@ enum FinderSettingsStore {
     }
 }
 
+struct SharedFolderStats {
+    let count: Int
+    let latestDate: Date?
+    let versionTag: String
+}
+
 enum SharedCatalogStore {
     private static let cacheLock = NSLock()
     private static let loadLock = NSLock()
@@ -144,6 +150,7 @@ enum SharedCatalogStore {
     private static var cachedInode: UInt64?
     private static var cachedSnapshot: SharedCatalogSnapshot?
     private static var cachedPathIndex: [String: SharedMediaRecord]?
+    private static var cachedFolderStats: [String: SharedFolderStats]?
 
     static func clearMemoryCache() {
         cacheLock.withLock {
@@ -152,6 +159,7 @@ enum SharedCatalogStore {
             cachedInode = nil
             cachedSnapshot = nil
             cachedPathIndex = nil
+            cachedFolderStats = nil
         }
     }
 
@@ -179,6 +187,56 @@ enum SharedCatalogStore {
             }
         }
         return index
+    }
+
+    private static func buildFolderStats(for snapshot: SharedCatalogSnapshot) -> [String: SharedFolderStats] {
+        var counts: [String: Int] = [:]
+        var latestDates: [String: Date] = [:]
+        for rec in snapshot.mediaItems {
+            let folder = normalizeFolderPath(rec.folderPath)
+            // Always update root ("") and every ancestor folder path in a single O(N) pass
+            counts["", default: 0] += 1
+            if let existing = latestDates[""] {
+                if rec.creationDate > existing { latestDates[""] = rec.creationDate }
+            } else {
+                latestDates[""] = rec.creationDate
+            }
+
+            guard !folder.isEmpty else { continue }
+            var current = ""
+            for part in folder.split(separator: "/") {
+                current = current.isEmpty ? String(part) : "\(current)/\(part)"
+                counts[current, default: 0] += 1
+                if let existing = latestDates[current] {
+                    if rec.creationDate > existing { latestDates[current] = rec.creationDate }
+                } else {
+                    latestDates[current] = rec.creationDate
+                }
+            }
+        }
+
+        var result: [String: SharedFolderStats] = [:]
+        result.reserveCapacity(counts.count)
+        for (path, count) in counts {
+            let latest = latestDates[path]
+            let ts = Int(latest?.timeIntervalSince1970 ?? 0)
+            result[path] = SharedFolderStats(count: count, latestDate: latest, versionTag: "c\(count)-t\(ts)")
+        }
+        return result
+    }
+
+    /// O(1) cached folder stats lookup (count, latestDate, versionTag) built in a single O(N) pass per snapshot.
+    static func folderStats(for normalizedFolderPath: String) -> SharedFolderStats {
+        let snapshot = load()
+        let statsMap: [String: SharedFolderStats] = cacheLock.withLock {
+            if let existing = cachedFolderStats {
+                return existing
+            }
+            let built = buildFolderStats(for: snapshot)
+            cachedFolderStats = built
+            return built
+        }
+        return statsMap[normalizedFolderPath] ?? SharedFolderStats(count: 0, latestDate: nil, versionTag: "c0-t0")
     }
 
     /// O(1) lookup of a bridge record by normalized relative path using the cached index.
@@ -222,6 +280,7 @@ enum SharedCatalogStore {
                     cachedInode = inode
                     cachedSnapshot = snapshot
                     cachedPathIndex = nil
+                    cachedFolderStats = nil
                 }
             }
         } catch {
@@ -282,6 +341,7 @@ enum SharedCatalogStore {
                     cachedInode = freshInode
                     cachedSnapshot = decoded
                     cachedPathIndex = nil
+                    cachedFolderStats = nil
                 }
             }
             return decoded

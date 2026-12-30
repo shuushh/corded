@@ -586,24 +586,8 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         in records: [SharedMediaRecord]
     ) -> (count: Int, latestDate: Date?, versionTag: String) {
         let norm = CordedItemID.normalize(folderPath)
-        let prefix = norm.isEmpty ? "" : norm + "/"
-        var count = 0
-        var latestDate: Date?
-
-        for rec in records {
-            let recFolder = CordedItemID.normalize(rec.folderPath)
-            if recFolder == norm || (!prefix.isEmpty && recFolder.hasPrefix(prefix)) {
-                count += 1
-                if let current = latestDate {
-                    if rec.creationDate > current { latestDate = rec.creationDate }
-                } else {
-                    latestDate = rec.creationDate
-                }
-            }
-        }
-
-        let ts = Int(latestDate?.timeIntervalSince1970 ?? 0)
-        return (count, latestDate, "c\(count)-t\(ts)")
+        let stats = SharedCatalogStore.folderStats(for: norm)
+        return (stats.count, stats.latestDate, stats.versionTag)
     }
 
     private func extractAllFolderPaths(from records: [SharedMediaRecord]) -> [String] {

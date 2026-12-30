@@ -570,9 +570,10 @@ final class AndroidDeviceManager {
         return allowFullImageDecode ? NSImage(data: data) : nil
     }
 
-    /// Streams an in-memory downsampled photo thumbnail directly over ADB Turbo without writing
-    /// any temporary file to disk. For larger photos (> 2 MB), reads only the first 256 KB to extract
-    /// the embedded EXIF thumbnail first so RAM stays minimal.
+    /// Streams an in-memory downsampled photo thumbnail directly over ADB Turbo (`exec-out cat`)
+    /// without writing any temporary file to disk. Runs strictly one photo at a time via
+    /// `TransferCoordinator`'s serial thumbnail worker and immediately downsamples to `maxPixelSize`
+    /// so RAM stays bounded.
     func fetchADBPhotoThumbnail(serial: String, remotePath: String, fileSize: Int64 = 0, maxPixelSize: Int = 360) async -> NSImage? {
         guard !isShuttingDown,
               (try? validateADBSerial(serial)) != nil,
@@ -582,20 +583,9 @@ final class AndroidDeviceManager {
         }
 
         let quotedRemotePath = SafeFileTransfer.posixShellQuote(remotePath)
-
-        // Fast low-RAM EXIF header read (256 KB) for larger photos before falling back to full read
-        if fileSize > 2_000_000 {
-            let headArgs = ["-L", adbSocketArgument, "-s", serial, "exec-out", "head", "-c", "262144", "--", quotedRemotePath]
-            if let img = await runADBThumbnailCommand(adbURL: adbURL, arguments: headArgs, maxPixelSize: maxPixelSize, allowFullImageDecode: false) {
-                return img
-            }
-            // Avoid pulling huge (> 8 MB) files without EXIF thumbnails into RAM just for a grid preview
-            if fileSize > 8_000_000 {
-                return nil
-            }
-        }
-
-        let fullArgs = ["-L", adbSocketArgument, "-s", serial, "exec-out", "cat", "--", quotedRemotePath]
+        // Pass a single command string to `adb exec-out`: modern `adb` auto-escapes multi-arg
+        // `exec-out` calls, which double-quotes `posixShellQuote` and breaks every path.
+        let fullArgs = ["-L", adbSocketArgument, "-s", serial, "exec-out", "cat -- \(quotedRemotePath)"]
         return await runADBThumbnailCommand(adbURL: adbURL, arguments: fullArgs, maxPixelSize: maxPixelSize, allowFullImageDecode: true)
     }
 
