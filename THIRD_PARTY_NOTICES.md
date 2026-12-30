@@ -1,6 +1,6 @@
 # Third-Party Notices & Open-Source Licenses
 
-**Corded** itself is licensed under the [MIT License](LICENSE).
+**Corded** itself is licensed under a [Source-Available / Non-Commercial License (All Rights Reserved)](LICENSE.md).
 
 Distributed binary releases of Corded (`Corded.app` / `Corded.dmg`) bundle or dynamically link against the third-party open-source components listed below. Corded uses **zero** third-party Swift Package Manager, CocoaPods, or Carthage dependencies; all other frameworks are standard macOS system frameworks provided by Apple.
 
@@ -77,15 +77,15 @@ Distributed binary releases of Corded (`Corded.app` / `Corded.dmg`) bundle or dy
 
 Understanding how Corded links against `libmtp` and `libusb` is important for license compliance:
 
-1. **Dynamic Linking Preserves Corded's MIT License:**
+1. **Dynamic Linking Preserves Corded's Source-Available License:**
    - Corded **dynamically links** against `libmtp.9.dylib` and `libusb-1.0.0.dylib` (stored as standalone `.dylib` files inside `Corded.app/Contents/Frameworks/`). It does **not** statically link either library into the `Corded` Mach-O binary.
-   - Under **LGPL-2.1 §6**, dynamically linking allows Corded's own source code to remain under the permissive **MIT License**, rather than requiring Corded itself to be licensed under LGPL/GPL.
+   - Under **LGPL-2.1 §6**, dynamically linking allows Corded's own source code to remain under its **Source-Available / Non-Commercial License** (`LICENSE.md`), rather than requiring Corded itself to be licensed under LGPL/GPL.
    - **Never switch `libmtp` or `libusb` to static libraries (`.a`)** unless you also satisfy LGPL-2.1 §6(a) (providing object files or full source code so users can relink against modified library versions).
 
 2. **Requirements When Distributing Prebuilt Binaries (`Corded.dmg` / GitHub Releases):**
    - **User Relinking Freedom:** Users may replace `Contents/Frameworks/libmtp.9.dylib` or `Contents/Frameworks/libusb-1.0.0.dylib` with compatible modified versions and re-sign the app locally (or rebuild Corded directly from this public repository). If macOS Hardened Runtime / notarization is enabled in the future, do not prevent users from rebuilding or replacing the LGPL dylibs.
    - **Include License Texts & Notices in the App / DMG:** Distributed binary packages (`Corded.dmg`) should ship:
-     - Corded's `LICENSE` (MIT)
+     - Corded's `LICENSE.md` (All Rights Reserved — Source-Available / Non-Commercial)
      - This `THIRD_PARTY_NOTICES.md` file
      - Full copies of the **LGPL-2.1** license text (for `libmtp` and `libusb`) and the **Apache-2.0** license text + `NOTICE` (for `adb`)
      - A visible attribution notice inside the macOS **About Corded** window (for example, via a bundled `Credits.rtf` or `Credits.html` in `Contents/Resources/`).

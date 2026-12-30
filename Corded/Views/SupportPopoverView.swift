@@ -98,7 +98,7 @@ struct SupportPopoverView: View {
                 VStack(alignment: .leading, spacing: 1.5) {
                     Text("Buy Me a Coffee")
                         .font(.system(size: 13.5, weight: .semibold))
-                    Text("Corded is free, offline & open source.")
+                    Text("Corded is free, offline & source-available.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }

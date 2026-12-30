@@ -24,10 +24,10 @@ find "${STAGE_DIR}/Corded.app" -name ".DS_Store" -delete
 
 APP_STAGED="${STAGE_DIR}/Corded.app"
 
-# Ensure LICENSE, THIRD_PARTY_NOTICES.md, and third-party license texts are bundled before signing
+# Ensure LICENSE.md, THIRD_PARTY_NOTICES.md, and third-party license texts are bundled before signing
 LIC_DIR="${APP_STAGED}/Contents/Resources/Licenses"
 mkdir -p "${LIC_DIR}"
-cp -f "${PROJECT_DIR}/LICENSE" "${LIC_DIR}/LICENSE"
+cp -f "${PROJECT_DIR}/LICENSE.md" "${LIC_DIR}/LICENSE.md"
 cp -f "${PROJECT_DIR}/THIRD_PARTY_NOTICES.md" "${LIC_DIR}/THIRD_PARTY_NOTICES.md"
 if [ -d "${PROJECT_DIR}/Licenses" ]; then
   cp -f "${PROJECT_DIR}/Licenses/"*.txt "${LIC_DIR}/"
