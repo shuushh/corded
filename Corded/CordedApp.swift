@@ -23,7 +23,7 @@ struct CordedApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Corded", id: "main") {
+        Window("Corded", id: "main") {
             ContentView(coordinator: coordinator)
                 .frame(minWidth: 740, minHeight: 540)
         }

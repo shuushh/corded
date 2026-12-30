@@ -76,6 +76,7 @@ void mtp_bridge_free_string(char *str);
 
 /// Streams photos/videos progressively. If target_folder_name is non-NULL and non-empty,
 /// scans only that root folder; otherwise scans DCIM first, then Pictures, Movies, Download.
+/// Returns 0 on complete scan, 1 if truncated by safety caps (15,000 items or depth 5), or -1 on error.
 int mtp_bridge_stream_media(uint32_t bus_location,
                             uint8_t devnum,
                             const char *target_folder_name,

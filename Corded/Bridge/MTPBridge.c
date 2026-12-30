@@ -12,6 +12,8 @@
 
 static pthread_once_t g_mtp_init_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_mtp_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_usb_check_mutex = PTHREAD_MUTEX_INITIALIZER;
+static libusb_context *g_usb_check_ctx = NULL;
 static atomic_bool g_mtp_abort_requested = false;
 
 static LIBMTP_mtpdevice_t *g_active_device = NULL;
@@ -61,20 +63,24 @@ void mtp_bridge_request_abort_and_close(int max_wait_ms) {
 }
 
 bool mtp_bridge_has_apple_mobile_usb_device(void) {
-    libusb_context *ctx = NULL;
-    if (libusb_init(&ctx) != 0 || ctx == NULL) {
-        return false;
+    pthread_mutex_lock(&g_usb_check_mutex);
+    if (g_usb_check_ctx == NULL) {
+        if (libusb_init(&g_usb_check_ctx) != 0 || g_usb_check_ctx == NULL) {
+            g_usb_check_ctx = NULL;
+            pthread_mutex_unlock(&g_usb_check_mutex);
+            return false;
+        }
     }
 
     libusb_device **list = NULL;
-    ssize_t cnt = libusb_get_device_list(ctx, &list);
+    ssize_t cnt = libusb_get_device_list(g_usb_check_ctx, &list);
     bool found = false;
 
     for (ssize_t i = 0; i < cnt; i++) {
         struct libusb_device_descriptor desc;
         if (libusb_get_device_descriptor(list[i], &desc) == 0) {
-            // Apple Inc. (0x05AC) iPhone / iPad / iPod Touch USB Product IDs (0x1290 - 0x12AF)
-            if (desc.idVendor == 0x05AC && desc.idProduct >= 0x1290 && desc.idProduct <= 0x12AF) {
+            // Apple Inc. (0x05AC) iPhone / iPad / iPod Touch USB Product IDs (covers 0x1280-0x12CF mobile range)
+            if (desc.idVendor == 0x05AC && desc.idProduct >= 0x1280 && desc.idProduct <= 0x12CF) {
                 found = true;
                 break;
             }
@@ -84,7 +90,7 @@ bool mtp_bridge_has_apple_mobile_usb_device(void) {
     if (list != NULL) {
         libusb_free_device_list(list, 1);
     }
-    libusb_exit(ctx);
+    pthread_mutex_unlock(&g_usb_check_mutex);
     return found;
 }
 
@@ -334,7 +340,12 @@ int mtp_bridge_inspect_storage(uint32_t bus_location,
     }
 
     // Refresh storage descriptors (important when user just unlocked phone and switched to File Transfer)
-    LIBMTP_Get_Storage(device, LIBMTP_STORAGE_SORTBY_NOTSORTED);
+    int storage_rc = LIBMTP_Get_Storage(device, LIBMTP_STORAGE_SORTBY_NOTSORTED);
+    if (storage_rc < 0 && device->storage == NULL) {
+        close_session_locked();
+        pthread_mutex_unlock(&g_mtp_mutex);
+        return -1;
+    }
 
     char *model = LIBMTP_Get_Modelname(device);
     char *friendly = LIBMTP_Get_Friendlyname(device);
@@ -360,13 +371,17 @@ int mtp_bridge_inspect_storage(uint32_t bus_location,
     MTPStorageInfoC *storages = NULL;
     if (s_count > 0) {
         storages = (MTPStorageInfoC *)calloc((size_t)s_count, sizeof(MTPStorageInfoC));
-        int idx = 0;
-        for (LIBMTP_devicestorage_t *s = device->storage; s != NULL; s = s->next) {
-            storages[idx].storage_id = s->id;
-            storages[idx].free_bytes = s->FreeSpaceInBytes;
-            storages[idx].max_bytes = s->MaxCapacity;
-            storages[idx].description = dup_or_default(s->StorageDescription, "Internal Storage");
-            idx++;
+        if (storages == NULL) {
+            s_count = 0;
+        } else {
+            int idx = 0;
+            for (LIBMTP_devicestorage_t *s = device->storage; s != NULL && idx < s_count; s = s->next) {
+                storages[idx].storage_id = s->id;
+                storages[idx].free_bytes = s->FreeSpaceInBytes;
+                storages[idx].max_bytes = s->MaxCapacity;
+                storages[idx].description = dup_or_default(s->StorageDescription, "Internal Storage");
+                idx++;
+            }
         }
     }
 
@@ -437,6 +452,7 @@ typedef struct {
     int batch_count;
     int total_emitted;
     bool cancelled;
+    bool truncated;
     MTPBridgeMediaBatchCallback cb;
     void *ctx;
 } StreamState;
@@ -458,8 +474,12 @@ static void stream_flush(StreamState *st) {
     st->batch_count = 0;
 }
 
-static void stream_emit(StreamState *st, const LIBMTP_file_t *f, int media_kind, const char *root_folder_name) {
-    if (st->cancelled || atomic_load(&g_mtp_abort_requested) || st->total_emitted >= 15000) return;
+static void stream_emit(StreamState *st, const LIBMTP_file_t *f, int media_kind, const char *folder_path) {
+    if (st->cancelled || atomic_load(&g_mtp_abort_requested)) return;
+    if (st->total_emitted >= 15000) {
+        st->truncated = true;
+        return;
+    }
     MTPFileInfoC *entry = &st->batch[st->batch_count++];
     entry->item_id = f->item_id;
     entry->parent_id = f->parent_id;
@@ -468,7 +488,7 @@ static void stream_emit(StreamState *st, const LIBMTP_file_t *f, int media_kind,
     entry->modification_date = (int64_t)f->modificationdate;
     entry->is_video = (media_kind == 2);
     entry->filename = dup_or_default(f->filename, "media_file");
-    entry->folder_name = dup_or_default(root_folder_name, "Storage");
+    entry->folder_name = dup_or_default(folder_path, "Storage");
     st->total_emitted++;
 
     if (st->batch_count >= 25) {
@@ -476,14 +496,42 @@ static void stream_emit(StreamState *st, const LIBMTP_file_t *f, int media_kind,
     }
 }
 
+typedef struct {
+    uint32_t item_id;
+    char *rel_path;
+} SubfolderEntry;
+
+static char *join_rel_path(const char *parent, const char *child) {
+    if (parent == NULL || parent[0] == '\0') {
+        return dup_or_default(child, "Folder");
+    }
+    size_t plen = strlen(parent);
+    size_t clen = strlen(child);
+    char *joined = (char *)malloc(plen + 1 + clen + 1);
+    if (joined != NULL) {
+        memcpy(joined, parent, plen);
+        joined[plen] = '/';
+        memcpy(joined + plen + 1, child, clen + 1);
+    }
+    return joined;
+}
+
 static void stream_scan_folder(LIBMTP_mtpdevice_t *device,
                                uint32_t storage_id,
                                uint32_t parent_id,
-                               const char *root_folder_name,
+                               const char *current_folder_path,
                                int depth,
                                int max_depth,
                                StreamState *st) {
-    if (st->cancelled || atomic_load(&g_mtp_abort_requested) || depth > max_depth || st->total_emitted >= 15000) {
+    if (st->cancelled || atomic_load(&g_mtp_abort_requested)) {
+        return;
+    }
+    if (depth > max_depth) {
+        st->truncated = true;
+        return;
+    }
+    if (st->total_emitted >= 15000) {
+        st->truncated = true;
         return;
     }
 
@@ -498,7 +546,7 @@ static void stream_scan_folder(LIBMTP_mtpdevice_t *device,
         return;
     }
 
-    uint32_t *subfolders = NULL;
+    SubfolderEntry *subfolders = NULL;
     int sub_count = 0;
     int sub_cap = 0;
 
@@ -511,20 +559,22 @@ static void stream_scan_folder(LIBMTP_mtpdevice_t *device,
             if (meta->filename != NULL && meta->filename[0] != '.') {
                 if (sub_count >= sub_cap) {
                     int next_cap = sub_cap == 0 ? 16 : sub_cap * 2;
-                    uint32_t *grown = (uint32_t *)realloc(subfolders, (size_t)next_cap * sizeof(uint32_t));
+                    SubfolderEntry *grown = (SubfolderEntry *)realloc(subfolders, (size_t)next_cap * sizeof(SubfolderEntry));
                     if (grown != NULL) {
                         subfolders = grown;
                         sub_cap = next_cap;
                     }
                 }
                 if (sub_count < sub_cap) {
-                    subfolders[sub_count++] = meta->item_id;
+                    subfolders[sub_count].item_id = meta->item_id;
+                    subfolders[sub_count].rel_path = join_rel_path(current_folder_path, meta->filename);
+                    sub_count++;
                 }
             }
         } else {
             int kind = classify_mtp_media(meta->filename, meta->filetype);
             if (kind > 0) {
-                stream_emit(st, meta, kind, root_folder_name);
+                stream_emit(st, meta, kind, current_folder_path);
             }
         }
 
@@ -534,10 +584,21 @@ static void stream_scan_folder(LIBMTP_mtpdevice_t *device,
     LIBMTP_FreeMemory(children);
     stream_flush(st);
 
-    for (int i = 0; i < sub_count && !st->cancelled; i++) {
-        stream_scan_folder(device, storage_id, subfolders[i], root_folder_name, depth + 1, max_depth, st);
+    for (int i = 0; i < sub_count && !st->cancelled && !atomic_load(&g_mtp_abort_requested); i++) {
+        stream_scan_folder(
+            device,
+            storage_id,
+            subfolders[i].item_id,
+            subfolders[i].rel_path ? subfolders[i].rel_path : current_folder_path,
+            depth + 1,
+            max_depth,
+            st
+        );
     }
 
+    for (int i = 0; i < sub_count; i++) {
+        free(subfolders[i].rel_path);
+    }
     free(subfolders);
 }
 
@@ -630,8 +691,9 @@ int mtp_bridge_stream_media(uint32_t bus_location,
     }
     free(targets);
 
+    bool was_truncated = st.truncated;
     pthread_mutex_unlock(&g_mtp_mutex);
-    return 0;
+    return was_truncated ? 1 : 0;
 }
 
 int mtp_bridge_get_thumbnail(uint32_t bus_location,
@@ -683,15 +745,20 @@ void mtp_bridge_free_bytes(unsigned char *data) {
 typedef struct {
     MTPBridgeProgressCallback cb;
     void *ctx;
+    bool cancelled_by_cb;
 } ProgressAdapter;
 
 static int mtp_progress_trampoline(uint64_t const sent, uint64_t const total, void const * const data) {
     if (atomic_load(&g_mtp_abort_requested)) {
         return 1;
     }
-    const ProgressAdapter *adapter = (const ProgressAdapter *)data;
+    ProgressAdapter *adapter = (ProgressAdapter *)data;
     if (adapter != NULL && adapter->cb != NULL) {
-        return adapter->cb(sent, total, adapter->ctx);
+        int rc = adapter->cb(sent, total, adapter->ctx);
+        if (rc != 0) {
+            adapter->cancelled_by_cb = true;
+        }
+        return rc;
     }
     return 0;
 }
@@ -712,7 +779,7 @@ int mtp_bridge_download_file(uint32_t bus_location,
         return -1;
     }
 
-    ProgressAdapter adapter = { progress_cb, context };
+    ProgressAdapter adapter = { progress_cb, context, false };
     int rc = LIBMTP_Get_File_To_File(
         device,
         item_id,
@@ -720,6 +787,10 @@ int mtp_bridge_download_file(uint32_t bus_location,
         progress_cb != NULL ? mtp_progress_trampoline : NULL,
         progress_cb != NULL ? &adapter : NULL
     );
+    // Close potentially stale USB handle on unexpected I/O error so the next attempt re-opens cleanly
+    if (rc != 0 && !adapter.cancelled_by_cb && !atomic_load(&g_mtp_abort_requested)) {
+        close_session_locked();
+    }
     pthread_mutex_unlock(&g_mtp_mutex);
 
     return rc;

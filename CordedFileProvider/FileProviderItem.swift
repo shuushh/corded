@@ -71,7 +71,13 @@ enum CordedItemID: Equatable {
 
     static func remoteADBPath(for relativePath: String) -> String {
         let norm = normalize(relativePath)
-        return norm.isEmpty ? "/sdcard" : "/sdcard/\(norm)"
+        if norm.isEmpty {
+            return "/sdcard"
+        }
+        if norm.hasPrefix("storage/") {
+            return "/\(norm)"
+        }
+        return "/sdcard/\(norm)"
     }
 
     private static func encode(_ value: String) -> String {

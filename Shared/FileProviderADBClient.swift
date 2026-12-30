@@ -24,6 +24,7 @@ final class FileProviderADBClient {
     private var metadataCache: [String: ADBRemoteEntry] = [:]
     private let idleLock = NSLock()
     private var idleShutdownWork: DispatchWorkItem?
+    private var hostWatchTimer: DispatchSourceTimer?
     private let detectLock = NSLock()
 
     private var adbExecutableURL: URL? {
@@ -66,14 +67,19 @@ final class FileProviderADBClient {
         idleLock.withLock {
             idleShutdownWork?.cancel()
             idleShutdownWork = nil
+            hostWatchTimer?.cancel()
+            hostWatchTimer = nil
         }
         let sockPath = SharedConstants.localADBSocketPath(suffix: "fp-adb")
-        guard FileManager.default.fileExists(atPath: sockPath) else { return }
-        _ = try? runADB(arguments: ["kill-server"], timeout: 2.0, scheduleIdleShutdown: false)
-        try? FileManager.default.removeItem(atPath: sockPath)
+        if FileManager.default.fileExists(atPath: sockPath) {
+            _ = try? runADB(arguments: ["kill-server"], timeout: 2.0, scheduleIdleShutdown: false)
+            try? FileManager.default.removeItem(atPath: sockPath)
+        }
+        SharedConstants.setFPADBActiveMarker(false)
     }
 
     private func bumpIdleShutdownTimer() {
+        SharedConstants.setFPADBActiveMarker(true)
         idleLock.withLock {
             idleShutdownWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
@@ -81,6 +87,20 @@ final class FileProviderADBClient {
             }
             idleShutdownWork = work
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45.0, execute: work)
+
+            // Watch `host_active.marker` every 0.4s while `fp-adb` is running so the moment
+            // `Corded.app` launches we release USB immediately without waiting for `fileproviderd`.
+            if hostWatchTimer == nil {
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + 0.4, repeating: 0.4)
+                timer.setEventHandler { [weak self] in
+                    if SharedConstants.isHostAppActiveMarkerPresent {
+                        self?.yieldUSBToHostApp()
+                    }
+                }
+                hostWatchTimer = timer
+                timer.resume()
+            }
         }
     }
 
@@ -447,47 +467,86 @@ final class FileProviderADBClient {
         }
     }
 
+    private func parseLSLine(
+        _ line: String,
+        isoDF: DateFormatter,
+        bsdYearDF: DateFormatter,
+        bsdTimeDF: DateFormatter,
+        currentYear: Int
+    ) -> (isDir: Bool, size: Int64, date: Date, rawName: String)? {
+        let isDir = line.hasPrefix("d")
+        let isFile = line.hasPrefix("-")
+        guard isDir || isFile else { return nil }
+
+        let fields = splitLSFields(line, maxFields: 8)
+        guard fields.count == 8 else { return nil }
+
+        let size: Int64
+        if isDir {
+            size = 0
+        } else {
+            guard let parsed = Int64(fields[4]), parsed >= 0 else { return nil }
+            size = parsed
+        }
+
+        if let iso = isoDF.date(from: "\(fields[5]) \(fields[6])") {
+            return (isDir, size, iso, fields[7])
+        }
+
+        // BusyBox / older Android format: `MMM dd HH:mm name` or `MMM dd yyyy name` (9 fields)
+        let bsdFields = splitLSFields(line, maxFields: 9)
+        guard bsdFields.count == 9 else { return nil }
+        let m = bsdFields[5]
+        let d = bsdFields[6]
+        let ty = bsdFields[7]
+        let date: Date
+        if ty.contains(":") {
+            date = bsdTimeDF.date(from: "\(m) \(d) \(ty) \(currentYear)") ?? Date()
+        } else {
+            date = bsdYearDF.date(from: "\(m) \(d) \(ty)") ?? Date()
+        }
+        return (isDir, size, date, bsdFields[8])
+    }
+
+    private func makeLSDateFormatters() -> (iso: DateFormatter, bsdYear: DateFormatter, bsdTime: DateFormatter, year: Int) {
+        let iso = DateFormatter()
+        iso.locale = Locale(identifier: "en_US_POSIX")
+        iso.dateFormat = "yyyy-MM-dd HH:mm"
+
+        let bsdYear = DateFormatter()
+        bsdYear.locale = Locale(identifier: "en_US_POSIX")
+        bsdYear.dateFormat = "MMM dd yyyy"
+
+        let bsdTime = DateFormatter()
+        bsdTime.locale = Locale(identifier: "en_US_POSIX")
+        bsdTime.dateFormat = "MMM dd HH:mm yyyy"
+
+        return (iso, bsdYear, bsdTime, Calendar.current.component(.year, from: Date()))
+    }
+
     private func parseSingleLSEntry(
         _ output: String,
         remotePath: String,
         expectedDirectory: Bool,
         serial: String
     ) -> ADBRemoteEntry? {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd HH:mm"
+        let fmts = makeLSDateFormatters()
+        let targetName = (remotePath as NSString).lastPathComponent
+        guard !targetName.isEmpty else { return nil }
 
         for rawLine in output.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .newlines)
             if line.isEmpty { continue }
-            let isDir = line.hasPrefix("d")
-            let isFile = line.hasPrefix("-")
-            guard isDir || isFile else { continue }
-            if isDir != expectedDirectory { continue }
-
-            let fields = splitLSFields(line, maxFields: 8)
-            guard fields.count == 8 else { continue }
-
-            let size: Int64
-            if isDir {
-                size = 0
-            } else {
-                guard let parsedSize = Int64(fields[4]), parsedSize >= 0 else { return nil }
-                size = parsedSize
-            }
-
-            let dateStr = "\(fields[5]) \(fields[6])"
-            let parsedDate = df.date(from: dateStr) ?? Date()
-            let targetName = (remotePath as NSString).lastPathComponent
-            guard !targetName.isEmpty else { return nil }
+            guard let parsed = parseLSLine(line, isoDF: fmts.iso, bsdYearDF: fmts.bsdYear, bsdTimeDF: fmts.bsdTime, currentYear: fmts.year),
+                  parsed.isDir == expectedDirectory else { continue }
 
             return ADBRemoteEntry(
                 serial: serial,
                 remotePath: remotePath,
                 name: targetName,
-                isDirectory: isDir,
-                fileSize: size,
-                modificationDate: parsedDate
+                isDirectory: parsed.isDir,
+                fileSize: parsed.size,
+                modificationDate: parsed.date
             )
         }
         return nil
@@ -496,40 +555,29 @@ final class FileProviderADBClient {
     private func parseLSOutput(_ output: String, parentDirectory: String, serial: String) -> [ADBRemoteEntry] {
         var result: [ADBRemoteEntry] = []
         let baseDir = parentDirectory.hasSuffix("/") ? String(parentDirectory.dropLast()) : parentDirectory
-
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd HH:mm"
+        let fmts = makeLSDateFormatters()
 
         for rawLine in output.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .newlines)
             if line.isEmpty || line.hasPrefix("total ") { continue }
 
-            let isDir = line.hasPrefix("d")
-            let isFile = line.hasPrefix("-")
-            guard isDir || isFile else { continue }
-
-            let fields = splitLSFields(line, maxFields: 8)
-            guard fields.count == 8 else { continue }
-
-            let size = isDir ? 0 : (Int64(fields[4]) ?? 0)
-            let dateStr = "\(fields[5]) \(fields[6])"
-            let rawName = fields[7]
+            guard let parsed = parseLSLine(line, isoDF: fmts.iso, bsdYearDF: fmts.bsdYear, bsdTimeDF: fmts.bsdTime, currentYear: fmts.year) else {
+                continue
+            }
 
             // Skip hidden dotfiles/folders (`.thumbnails`, `.trashed-*`, `.nomedia`)
-            guard !rawName.isEmpty, !rawName.hasPrefix(".") else { continue }
+            guard !parsed.rawName.isEmpty, !parsed.rawName.hasPrefix(".") else { continue }
 
-            let fullPath = "\(baseDir)/\(rawName)"
+            let fullPath = "\(baseDir)/\(parsed.rawName)"
             guard isValidRemotePath(fullPath) else { continue }
 
-            let parsedDate = df.date(from: dateStr) ?? Date()
             result.append(ADBRemoteEntry(
                 serial: serial,
                 remotePath: fullPath,
-                name: rawName,
-                isDirectory: isDir,
-                fileSize: size,
-                modificationDate: parsedDate
+                name: parsed.rawName,
+                isDirectory: parsed.isDir,
+                fileSize: parsed.size,
+                modificationDate: parsed.date
             ))
         }
 

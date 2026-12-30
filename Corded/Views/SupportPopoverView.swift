@@ -30,8 +30,8 @@ enum SupportMethod: String, CaseIterable, Identifiable {
         }
     }
 
-    var url: URL {
-        URL(string: urlString)!
+    var url: URL? {
+        URL(string: urlString)
     }
 
     var accentColor: Color {
@@ -44,9 +44,14 @@ enum SupportMethod: String, CaseIterable, Identifiable {
 
 private enum OfflineQRCodeGenerator {
     private static let context = CIContext()
+    private static let cacheLock = NSLock()
+    private static var cache: [String: NSImage] = [:]
 
-    /// Generates a razor-sharp QR code completely offline using CoreImage (`CIQRCodeGenerator`).
+    /// Generates and caches a razor-sharp QR code completely offline using CoreImage (`CIQRCodeGenerator`).
     static func makeQRCodeImage(for text: String) -> NSImage? {
+        if let cached = cacheLock.withLock({ cache[text] }) {
+            return cached
+        }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"
@@ -60,16 +65,21 @@ private enum OfflineQRCodeGenerator {
             return nil
         }
 
-        return NSImage(
+        let image = NSImage(
             cgImage: cgImage,
             size: NSSize(width: scaledImage.extent.width, height: scaledImage.extent.height)
         )
+        cacheLock.withLock {
+            cache[text] = image
+        }
+        return image
     }
 }
 
 struct SupportPopoverView: View {
     @State private var selectedMethod: SupportMethod = .kofi
     @State private var copiedLink = false
+    @State private var copyResetTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -101,6 +111,8 @@ struct SupportPopoverView: View {
                 ForEach(SupportMethod.allCases) { method in
                     let active = selectedMethod == method
                     Button {
+                        copyResetTask?.cancel()
+                        copyResetTask = nil
                         withAnimation(.snappy(duration: 0.18)) {
                             selectedMethod = method
                             copiedLink = false
@@ -158,7 +170,9 @@ struct SupportPopoverView: View {
             // Browser / Copy Fallback Buttons
             HStack(spacing: 8) {
                 Button {
-                    NSWorkspace.shared.open(selectedMethod.url)
+                    if let url = selectedMethod.url {
+                        NSWorkspace.shared.open(url)
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Text("Open \(selectedMethod.rawValue)")
@@ -177,10 +191,13 @@ struct SupportPopoverView: View {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(selectedMethod.urlString, forType: .string)
+                    copyResetTask?.cancel()
                     withAnimation(.snappy(duration: 0.16)) {
                         copiedLink = true
                     }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                    copyResetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        guard !Task.isCancelled else { return }
                         withAnimation(.snappy(duration: 0.16)) {
                             copiedLink = false
                         }

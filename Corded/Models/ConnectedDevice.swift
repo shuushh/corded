@@ -15,6 +15,21 @@ enum ADBConnectionState: Equatable {
         if case .unauthorized = self { return true }
         return false
     }
+
+    var unauthorizedSerial: String? {
+        if case .unauthorized(let serial) = self { return serial }
+        return nil
+    }
+
+    var isUnavailable: Bool {
+        if case .unavailable = self { return true }
+        return false
+    }
+
+    var unavailableReason: String? {
+        if case .unavailable(let reason) = self { return reason }
+        return nil
+    }
 }
 
 struct DeviceStorageVolume: Identifiable, Hashable {
@@ -49,6 +64,8 @@ struct ConnectedDevice: Identifiable, Hashable {
     var mtpBusLocation: UInt32?
     var mtpDevNum: UInt8?
     var isLockedOrPasscodeRequired: Bool = false
+    var iCloudPhotosEnabled: Bool = false
+    var iCloudOptimizeStorage: Bool = false
     var storageVolumes: [DeviceStorageVolume] = []
     var rootFolders: [String] = []
 

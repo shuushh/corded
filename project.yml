@@ -96,7 +96,11 @@ targets:
 
           install_name_tool -id "@rpath/libusb-1.0.0.dylib" "${FW_DIR}/libusb-1.0.0.dylib"
           install_name_tool -id "@rpath/libmtp.9.dylib" "${FW_DIR}/libmtp.9.dylib"
-          install_name_tool -change "/opt/homebrew/opt/libusb/lib/libusb-1.0.0.dylib" "@loader_path/libusb-1.0.0.dylib" "${FW_DIR}/libmtp.9.dylib" || true
+          for lib in $(otool -L "${FW_DIR}/libmtp.9.dylib" | awk '/libusb-1\.0\.0\.dylib/ {print $1}'); do
+            if [ "${lib}" != "@loader_path/libusb-1.0.0.dylib" ]; then
+              install_name_tool -change "${lib}" "@loader_path/libusb-1.0.0.dylib" "${FW_DIR}/libmtp.9.dylib"
+            fi
+          done
 
           # Fix any accidental Homebrew path on the main binary
           if otool -L "${BIN_PATH}" | grep -q "/opt/homebrew"; then
@@ -106,7 +110,7 @@ targets:
             done
           fi
 
-          # Bundle LICENSE, THIRD_PARTY_NOTICES.md, and third-party license texts
+          # Bundle LICENSE, THIRD_PARTY_NOTICES.md, third-party license texts, and About box Credits.rtf
           LIC_DIR="${RES_DIR}/Licenses"
           mkdir -p "${LIC_DIR}"
           cp -f "${PROJECT_DIR}/LICENSE" "${LIC_DIR}/LICENSE"
@@ -116,6 +120,9 @@ targets:
           fi
           if [ -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" ]; then
             cp -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" "${LIC_DIR}/ADB_NOTICE.txt"
+          fi
+          if [ -f "${PROJECT_DIR}/Corded/Resources/Credits.rtf" ]; then
+            cp -f "${PROJECT_DIR}/Corded/Resources/Credits.rtf" "${RES_DIR}/Credits.rtf"
           fi
 
           # Strip Finder/quarantine/provenance xattrs so codesign succeeds cleanly
@@ -134,7 +141,7 @@ targets:
           fi
 
           xattr -cr "${APP_BUNDLE}" || true
-          codesign --force --sign - --entitlements "${PROJECT_DIR}/Corded/Corded.entitlements" "${APP_BUNDLE}" || true
+          codesign --force --sign - --entitlements "${PROJECT_DIR}/Corded/Corded.entitlements" "${APP_BUNDLE}"
 
   CordedFileProvider:
     type: app-extension

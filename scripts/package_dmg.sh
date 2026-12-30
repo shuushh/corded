@@ -3,7 +3,7 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_SRC="${PROJECT_DIR}/build/Release/Corded.app"
-STAGE_DIR="/tmp/corded-dmg-staging"
+STAGE_DIR="$(mktemp -d /tmp/corded-dmg-staging.XXXXXX)"
 DIST_DIR="${PROJECT_DIR}/dist"
 DMG_OUT="${DIST_DIR}/Corded.dmg"
 
@@ -14,8 +14,7 @@ if [ ! -d "${APP_SRC}" ]; then
   exit 1
 fi
 
-rm -rf "${STAGE_DIR}"
-mkdir -p "${STAGE_DIR}" "${DIST_DIR}"
+mkdir -p "${DIST_DIR}"
 rm -f "${DMG_OUT}"
 
 # Copy cleanly without resource forks / Finder metadata
@@ -35,6 +34,9 @@ if [ -d "${PROJECT_DIR}/Licenses" ]; then
 fi
 if [ -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" ]; then
   cp -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" "${LIC_DIR}/ADB_NOTICE.txt"
+fi
+if [ -f "${PROJECT_DIR}/Corded/Resources/Credits.rtf" ]; then
+  cp -f "${PROJECT_DIR}/Corded/Resources/Credits.rtf" "${APP_STAGED}/Contents/Resources/Credits.rtf"
 fi
 
 # Inside-out ad-hoc code signing with strict offline entitlements

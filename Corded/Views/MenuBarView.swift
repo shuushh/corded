@@ -4,6 +4,21 @@ struct MenuBarView: View {
     @ObservedObject var coordinator: TransferCoordinator
     @Environment(\.openWindow) private var openWindow
 
+    private var visibleSelectedCount: Int {
+        coordinator.filteredMediaItems.reduce(0) { count, item in
+            count + (coordinator.selectedItemIDs.contains(item.id) ? 1 : 0)
+        }
+    }
+
+    private func deviceSubtitle(for device: ConnectedDevice) -> String {
+        if device.transport == .mtpFallback,
+           let unauthSerial = coordinator.adbState.unauthorizedSerial,
+           (device.serial == unauthSerial || coordinator.devices.filter({ $0.kind == .android }).count == 1) {
+            return "Tap Allow USB Debugging"
+        }
+        return device.subtitle
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -32,7 +47,7 @@ struct MenuBarView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(device.name)
                                 .font(.system(size: 12, weight: .semibold))
-                            Text(device.subtitle)
+                            Text(deviceSubtitle(for: device))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -62,15 +77,15 @@ struct MenuBarView: View {
 
             Button("Open Corded") {
                 openWindow(id: "main")
-                NSApp.activate(ignoringOtherApps: true)
+                NSApp.activate()
             }
 
-            Button(coordinator.selectedItemIDs.isEmpty
+            Button(visibleSelectedCount == 0
                    ? "Copy Selected to Mac"
-                   : "Copy Selected to Mac (\(coordinator.selectedItemIDs.count))") {
+                   : "Copy Selected to Mac (\(visibleSelectedCount))") {
                 coordinator.copySelectedToMac()
             }
-            .disabled(coordinator.selectedItemIDs.isEmpty || coordinator.progress.isTransferring)
+            .disabled(visibleSelectedCount == 0 || coordinator.progress.isTransferring)
 
             Button("Reveal \(coordinator.abbreviatedDestinationPath)") {
                 coordinator.revealDestinationInFinder()

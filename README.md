@@ -50,6 +50,49 @@ After dragging **Corded** into `/Applications`, open **Terminal** and run:
 xattr -cr /Applications/Corded.app
 ```
 
+Then open **Corded** normally from `/Applications`.
+
+</details>
+
+---
+
+## Features
+
+- **Android ADB Turbo + Plug-and-Play MTP:** Direct USB-C throughput over a private sandbox-local UNIX domain socket (`ADB_MDNS=0`, zero TCP), with automatic `libmtp`/`libusb` fallback when USB Debugging isn't enabled.
+- **Native iPhone USB:** Uses Apple's `ImageCaptureCore` framework directly, gated on Apple USB device presence so `ptpcamerad` never hijacks Android MTP sessions.
+- **Finder Sidebar Explorer (`CordedFileProvider`):** Browse phone folders (`DCIM`, `Pictures`, `Movies`, `Download`) directly in Finder with lazy on-demand fetching, 30-second automatic cache eviction, and a 500 MB / bulk-download storage guard.
+- **Strict Offline & Safety Guarantees:** App Sandbox with **zero network entitlements**, atomic `.corded.part` staging, non-overwriting duplicate handling, and strictly read-only access on connected phones (originals are never deleted or modified).
+
+---
+
+## Building from Source
+
+Requirements: macOS 14+ (Apple Silicon `arm64`), Xcode 16+, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and [create-dmg](https://github.com/create-dmg/create-dmg) (for `.dmg` packaging).
+
+1. Populate `Vendor/` (excluded from Git):
+   - Build `libusb 1.0.30` and `libmtp 1.1.23` (`--disable-mtpz`) with `MACOSX_DEPLOYMENT_TARGET=14.0` (`-arch arm64`) and place `libusb-1.0.0.dylib` and `libmtp.9.dylib` in `Vendor/lib/` with headers in `Vendor/include/`.
+   - Place an `arm64` `adb` binary in `Vendor/bin/adb` (and optional AOSP `NOTICE.txt` in `Vendor/bin/NOTICE.txt`).
+2. Generate the Xcode project and build Release:
+
+```zsh
+xcodegen generate
+xcodebuild -project Corded.xcodeproj -scheme Corded -configuration Release -arch arm64 SYMROOT="$PWD/build" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+```
+
+3. Package a verified standalone `Corded.dmg`:
+
+```zsh
+./scripts/package_dmg.sh
+```
+
+---
+
+## License & Third-Party Notices
+
+Corded is released under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for attributions and LGPL-2.1 / Apache-2.0 details for `libmtp`, `libusb`, and `adb`.
+
+```
+
 Then open **Corded** normally.
 
 > **Finder sidebar tip:** If **Corded** doesn't appear in your Finder sidebar immediately after the first launch, restart Finder's extension process:

@@ -53,10 +53,28 @@ final class AndroidDeviceManager {
     }
 
     private let processLock = NSLock()
+    private let stateLock = NSLock()
     private var runningProcesses: [ObjectIdentifier: TrackedProcess] = [:]
     private var pollingTask: Task<Void, Never>?
-    private var isShuttingDown = false
-    private var hasPerformedColdADBReset = false
+    private var _isShuttingDown = false
+    private var _hasPerformedColdADBReset = false
+
+    private var isShuttingDown: Bool {
+        get { stateLock.withLock { _isShuttingDown } }
+        set { stateLock.withLock { _isShuttingDown = newValue } }
+    }
+
+    private func claimColdADBResetIfNeeded() -> Bool {
+        stateLock.withLock {
+            if _hasPerformedColdADBReset { return false }
+            _hasPerformedColdADBReset = true
+            return true
+        }
+    }
+
+    private static func safeInt64(_ raw: UInt64) -> Int64 {
+        raw == UInt64.max ? 0 : Int64(clamping: raw)
+    }
 
     /// Private UNIX domain socket inside the app's sandbox temporary directory so `adb` runs 100% offline
     /// without needing any TCP/network entitlements (`com.apple.security.network.client` / `server`).
@@ -96,8 +114,7 @@ final class AndroidDeviceManager {
             // On the first check after launch, clear any stale adb daemon from a prior force-quit/crash
             // so the fresh daemon performs a clean USB enumeration immediately.
             var justResetDaemon = false
-            if !hasPerformedColdADBReset {
-                hasPerformedColdADBReset = true
+            if claimColdADBResetIfNeeded() {
                 _ = try? await runADBWithStderr(arguments: ["kill-server"], timeout: 2.5)
                 justResetDaemon = true
             }
@@ -126,14 +143,20 @@ final class AndroidDeviceManager {
                 return (entries, .unauthorized(serial: unauthorized.serial))
             }
             return (entries, .mtpOnly)
-        } catch {
+        } catch AndroidTransferError.bundledADBMissing {
+            return ([], .unavailable(reason: "Bundled ADB binary is missing."))
+        } catch AndroidTransferError.cancelled {
             return ([], .mtpOnly)
+        } catch {
+            return ([], .unavailable(reason: error.localizedDescription))
         }
     }
 
     /// Detects Android devices across both ADB Turbo and MTP fallback.
     func discoverAndroidDevices(preferADBTurbo: Bool) async -> (devices: [ConnectedDevice], adbState: ADBConnectionState) {
-        let adbResult = await checkADBDevices()
+        let adbResult = preferADBTurbo
+            ? await checkADBDevices()
+            : (entries: [ADBDeviceEntry](), state: ADBConnectionState.mtpOnly)
         let authorizedADB = adbResult.entries.filter { $0.state == "device" }
 
         if preferADBTurbo && !authorizedADB.isEmpty {
@@ -157,7 +180,7 @@ final class AndroidDeviceManager {
             return (mtpDevices, adbResult.state)
         }
 
-        if let unauth = adbResult.entries.first(where: { $0.state == "unauthorized" }) {
+        if preferADBTurbo, let unauth = adbResult.entries.first(where: { $0.state == "unauthorized" }) {
             let pendingDevice = ConnectedDevice(
                 id: "android-unauth-\(unauth.serial)",
                 name: "Android Device (Tap Allow)",
@@ -167,21 +190,6 @@ final class AndroidDeviceManager {
                 transport: .mtpFallback
             )
             return ([pendingDevice], adbResult.state)
-        }
-
-        if !authorizedADB.isEmpty {
-            let devices = authorizedADB.map { entry in
-                ConnectedDevice(
-                    id: "android-adb-\(entry.serial)",
-                    name: entry.model.isEmpty ? "Android Phone" : entry.model,
-                    model: entry.model.isEmpty ? "Android Device" : entry.model,
-                    serial: entry.serial,
-                    kind: .android,
-                    transport: .adbTurbo,
-                    rootFolders: ["DCIM", "Pictures", "Movies", "Download"]
-                )
-            }
-            return (devices, adbResult.state)
         }
 
         return ([], adbResult.state)
@@ -259,8 +267,8 @@ final class AndroidDeviceManager {
                     volumes.append(DeviceStorageVolume(
                         id: s.storage_id,
                         name: desc,
-                        freeBytes: Int64(s.free_bytes),
-                        totalBytes: Int64(s.max_bytes)
+                        freeBytes: Self.safeInt64(s.free_bytes),
+                        totalBytes: Self.safeInt64(s.max_bytes)
                     ))
                 }
             }
@@ -299,13 +307,23 @@ final class AndroidDeviceManager {
         guard let output = try? await runADB(arguments: ["-s", serial, "shell", "df", "-k", "--", quotedPath], timeout: 5.0) else {
             return []
         }
-        // Parse `df -k /sdcard` second line: Filesystem 1K-blocks Used Available Use% Mounted
-        let lines = output.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        // Parse `df -k /sdcard` — handle both single-line and line-wrapped device paths
+        let lines = output.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         guard lines.count >= 2 else { return [] }
-        let cols = lines[1].split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        guard cols.count >= 4,
-              let totalKB = Int64(cols[1]),
-              let availKB = Int64(cols[3]) else { return [] }
+        let dataTokens: [String]
+        let row1 = lines[1].split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        if row1.count >= 4 {
+            dataTokens = row1
+        } else if lines.count >= 3 {
+            dataTokens = row1 + lines[2].split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        } else {
+            return []
+        }
+        guard dataTokens.count >= 4,
+              let totalKB = Int64(dataTokens[1]),
+              let availKB = Int64(dataTokens[3]) else { return [] }
         return [
             DeviceStorageVolume(
                 id: 1,
@@ -318,18 +336,21 @@ final class AndroidDeviceManager {
 
     // MARK: - Progressive Media Streaming (ADB Turbo + MTP Fallback)
 
+    /// Streams media batches progressively. Returns `true` if the scan hit MTP safety caps (15,000 items or depth 5).
+    @discardableResult
     func streamMedia(
         for device: ConnectedDevice,
         folderFilter: String?,
         isCancelled: @escaping () -> Bool,
         onBatch: @escaping ([MediaItem]) -> Void
-    ) async throws {
+    ) async throws -> Bool {
         switch device.transport {
         case .adbTurbo:
             try await streamMediaViaADB(device: device, folderFilter: folderFilter, isCancelled: isCancelled, onBatch: onBatch)
+            return false
         case .mtpFallback:
-            guard let bus = device.mtpBusLocation, let dev = device.mtpDevNum else { return }
-            try await streamMediaViaMTP(
+            guard let bus = device.mtpBusLocation, let dev = device.mtpDevNum else { return false }
+            return try await streamMediaViaMTP(
                 device: device,
                 busLocation: bus,
                 devNum: dev,
@@ -338,7 +359,7 @@ final class AndroidDeviceManager {
                 onBatch: onBatch
             )
         case .imageCapture:
-            break
+            return false
         }
     }
 
@@ -362,7 +383,7 @@ final class AndroidDeviceManager {
         for root in roots {
             if isCancelled() { return }
             let quotedRoot = SafeFileTransfer.posixShellQuote(root)
-            let output = (try? await runADB(arguments: ["-s", device.serial, "shell", "ls", "-lnR", "--", quotedRoot], timeout: 15.0)) ?? ""
+            let output = (try? await runADB(arguments: ["-s", device.serial, "shell", "ls", "-lnRL", "--", quotedRoot], timeout: 15.0)) ?? ""
             let folderLabel = URL(fileURLWithPath: root).lastPathComponent
             let parsed = parseRecursiveLSOutput(
                 output,
@@ -404,7 +425,7 @@ final class AndroidDeviceManager {
         folderFilter: String?,
         isCancelled: @escaping () -> Bool,
         onBatch: @escaping ([MediaItem]) -> Void
-    ) async throws {
+    ) async throws -> Bool {
         let rc: Int32 = await Task.detached(priority: .userInitiated) {
             let ctx = MTPStreamContext(
                 deviceID: device.id,
@@ -442,7 +463,7 @@ final class AndroidDeviceManager {
                         remotePath: nil,
                         mtpObjectID: entry.item_id,
                         kind: kind,
-                        fileSize: Int64(entry.filesize),
+                        fileSize: AndroidDeviceManager.safeInt64(entry.filesize),
                         creationDate: date,
                         source: .androidMTP(busLocation: context.busLocation, devNum: context.devNum),
                         folderName: folder
@@ -464,9 +485,10 @@ final class AndroidDeviceManager {
             }
         }.value
 
-        if rc != 0 && !isCancelled() {
+        if rc < 0 && !isCancelled() {
             throw AndroidTransferError.mtpBusyBySystemDaemon
         }
+        return rc == 1
     }
 
     func fetchMTPThumbnail(busLocation: UInt32, devNum: UInt8, objectID: UInt32) async -> NSImage? {
@@ -556,7 +578,6 @@ final class AndroidDeviceManager {
             policy: policy
         )
         if precheck.skippedAsDuplicate {
-            progressHandler(item.fileSize, item.fileSize)
             return (precheck.url, true)
         }
 
@@ -694,7 +715,10 @@ final class AndroidDeviceManager {
             let callback: MTPBridgeProgressCallback = { sent, total, rawCtx in
                 guard let rawCtx else { return 0 }
                 let context = Unmanaged<MTPTransferContext>.fromOpaque(rawCtx).takeUnretainedValue()
-                context.progressHandler(Int64(sent), Int64(max(total, 1)))
+                context.progressHandler(
+                    AndroidDeviceManager.safeInt64(sent),
+                    max(AndroidDeviceManager.safeInt64(total), 1)
+                )
                 return context.isCancelled() ? 1 : 0
             }
 
@@ -1004,9 +1028,18 @@ final class AndroidDeviceManager {
         var items: [MediaItem] = []
         var currentDir = defaultRoot
 
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let isoDF = DateFormatter()
+        isoDF.locale = Locale(identifier: "en_US_POSIX")
+        isoDF.dateFormat = "yyyy-MM-dd HH:mm"
+
+        let bsdYearDF = DateFormatter()
+        bsdYearDF.locale = Locale(identifier: "en_US_POSIX")
+        bsdYearDF.dateFormat = "MMM dd yyyy"
+
+        let bsdTimeDF = DateFormatter()
+        bsdTimeDF.locale = Locale(identifier: "en_US_POSIX")
+        bsdTimeDF.dateFormat = "MMM dd HH:mm yyyy"
+        let currentYear = Calendar.current.component(.year, from: Date())
 
         for rawLine in output.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .newlines)
@@ -1023,8 +1056,26 @@ final class AndroidDeviceManager {
             guard parts.count == 8 else { continue }
 
             let size = Int64(parts[4]) ?? 0
-            let dateStr = "\(parts[5]) \(parts[6])"
-            let rawName = parts[7]
+            let parsedDate: Date
+            let rawName: String
+
+            if let iso = isoDF.date(from: "\(parts[5]) \(parts[6])") {
+                parsedDate = iso
+                rawName = parts[7]
+            } else {
+                // BusyBox / older Android format: `MMM dd HH:mm filename` or `MMM dd yyyy filename` (9 fields)
+                let bsdParts = splitLSFields(line, maxFields: 9)
+                guard bsdParts.count == 9 else { continue }
+                rawName = bsdParts[8]
+                let m = bsdParts[5]
+                let d = bsdParts[6]
+                let ty = bsdParts[7]
+                if ty.contains(":") {
+                    parsedDate = bsdTimeDF.date(from: "\(m) \(d) \(ty) \(currentYear)") ?? Date()
+                } else {
+                    parsedDate = bsdYearDF.date(from: "\(m) \(d) \(ty)") ?? Date()
+                }
+            }
 
             guard !rawName.hasPrefix(".") else { continue }
             guard let kind = SafeFileTransfer.classifyMediaKind(filename: rawName) else { continue }
@@ -1033,7 +1084,6 @@ final class AndroidDeviceManager {
             guard (try? validateRemotePath(remotePath)) != nil else { continue }
 
             let safeName = SafeFileTransfer.sanitizeFilename(rawName)
-            let parsedDate = dateFormatter.date(from: dateStr) ?? Date()
 
             items.append(MediaItem(
                 id: "\(deviceID)-adb-\(remotePath)",

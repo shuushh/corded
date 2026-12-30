@@ -29,8 +29,11 @@ struct ContentView: View {
                         availableWidth: windowGeo.size.width
                     )
 
-                    // Inline ADB Setup Card (only shown when user enables Turbo & ADB isn't authorized yet)
-                    if coordinator.showADBSetupCard && !coordinator.adbState.isAuthorized {
+                    // Inline ADB Setup Card (only shown when viewing an Android phone and ADB isn't authorized yet)
+                    if coordinator.showADBSetupCard,
+                       !coordinator.adbState.isAuthorized,
+                       coordinator.selectedDevice?.kind == .android,
+                       (coordinator.hasAndroidDevice || coordinator.adbState.isUnauthorized || coordinator.adbState.isUnavailable) {
                         ADBSetupCardView(
                             adbState: coordinator.adbState,
                             onDismiss: { coordinator.dismissADBSetupCard() }
@@ -67,7 +70,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var mediaCanvas: some View {
-        if coordinator.isRefreshingMedia && coordinator.filteredMediaItems.isEmpty {
+        if coordinator.isRefreshingMedia && coordinator.mediaItems.isEmpty {
             VStack(spacing: 14) {
                 ProgressView()
                     .controlSize(.regular)
@@ -119,7 +122,7 @@ struct ContentView: View {
                     mediaItemsCollection(coordinator.filteredMediaItems)
                         .padding(.horizontal, 24)
                         .padding(.top, 20)
-                        .padding(.bottom, 108)
+                        .padding(.bottom, 24)
                 }
             }
         }
@@ -330,16 +333,57 @@ struct ContentView: View {
             Image(systemName: "photo.on.rectangle.angled")
                 .font(.system(size: 38, weight: .light))
                 .foregroundStyle(.secondary)
-            if coordinator.selectedDevice?.isLockedOrPasscodeRequired == true {
+            if !coordinator.searchText.isEmpty || coordinator.filter != .all {
+                Text("No Matching Photos or Videos")
+                    .font(.system(size: 16, weight: .semibold))
+                Text("No items match your current search or filter.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+                Button("Clear Search & Filters") {
+                    coordinator.clearSearchAndFilters()
+                }
+                .controlSize(.small)
+                .padding(.top, 4)
+            } else if coordinator.selectedDevice?.isLockedOrPasscodeRequired == true {
                 Text("Unlock Your iPhone & Tap \"Trust\"")
                     .font(.system(size: 16, weight: .semibold))
                 Text("Your photos and videos will stream into the timeline automatically once unlocked.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
+                Button("Refresh iPhone") {
+                    coordinator.refreshAllDevices()
+                }
+                .controlSize(.small)
+                .padding(.top, 4)
+            } else if let dev = coordinator.selectedDevice, dev.kind == .iPhone {
+                if dev.iCloudPhotosEnabled && dev.iCloudOptimizeStorage {
+                    Text("No Local USB Photos Available on iPhone")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("This iPhone has iCloud Photos with \"Optimize iPhone Storage\" enabled (or hasn't been Trusted in Finder yet). iOS only exposes locally stored originals over USB — make sure you tapped \"Trust\" on your iPhone, or switch iCloud Photos to \"Download and Keep Originals\".")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+                } else {
+                    Text("No Photos or Videos Found on iPhone")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("Make sure your iPhone is unlocked and you tapped \"Trust This Computer\" when prompted, then click Refresh.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
+                }
+                Button("Refresh iPhone") {
+                    coordinator.refreshAllDevices()
+                }
+                .controlSize(.small)
+                .padding(.top, 4)
             } else {
                 Text("No Matching Photos or Videos")
                     .font(.system(size: 16, weight: .semibold))
-                Text("Try clearing the search/filter, unlocking your phone, or selecting \"File Transfer\" in your Android USB notification.")
+                Text("Try unlocking your Android phone and selecting \"File Transfer\" in the USB notification, then click Refresh.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -381,19 +425,29 @@ struct ContentView: View {
     private func makeDragProvider(for item: MediaItem) -> NSItemProvider {
         let provider = NSItemProvider()
         provider.suggestedName = item.sanitizedFilename
+        let ext = (item.sanitizedFilename as NSString).pathExtension.lowercased()
+        let contentType: UTType
+        if !ext.isEmpty, let specific = UTType(filenameExtension: ext) {
+            contentType = specific
+        } else {
+            contentType = item.kind == .video ? .movie : .image
+        }
         provider.registerFileRepresentation(
-            forTypeIdentifier: UTType.data.identifier,
+            forTypeIdentifier: contentType.identifier,
             fileOptions: [],
             visibility: .all
         ) { completion in
+            let progress = Progress(totalUnitCount: max(item.fileSize, 1))
             Task { @MainActor in
-                if let url = await coordinator.exportSingleItemForDrag(item) {
+                do {
+                    let url = try await coordinator.exportSingleItemForDrag(item)
+                    progress.completedUnitCount = progress.totalUnitCount
                     completion(url, false, nil)
-                } else {
-                    completion(nil, false, SafeTransferError.atomicCommitFailed("Drag export failed."))
+                } catch {
+                    completion(nil, false, error)
                 }
             }
-            return nil
+            return progress
         }
         return provider
     }

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
@@ -28,17 +29,28 @@ struct TransferProgressState: Equatable {
 final class TransferCoordinator: ObservableObject {
     @Published var devices: [ConnectedDevice] = []
     @Published var selectedDeviceID: String?
-    @Published var mediaItems: [MediaItem] = []
+    @Published var mediaItems: [MediaItem] = [] {
+        didSet { recomputeFilteredAndGroupedMedia() }
+    }
+    @Published private(set) var filteredMediaItems: [MediaItem] = []
+    @Published private(set) var yearGroups: [YearTimelineGroup] = []
     @Published var thumbnails: [String: NSImage] = [:]
     @Published var videoDurations: [String: TimeInterval] = [:]
     @Published var selectedItemIDs: Set<String> = []
 
-    @Published var filter: MediaFilter = .all
-    @Published var sortOption: MediaSortOption = .dateNewest
-    @Published var groupingMode: MediaGroupingMode = .yearAndMonth
-    @Published var selectedFolder: String? = nil // nil = All Media Folders
+    @Published var filter: MediaFilter = .all {
+        didSet { recomputeFilteredAndGroupedMedia() }
+    }
+    @Published var sortOption: MediaSortOption = .dateNewest {
+        didSet { recomputeFilteredAndGroupedMedia() }
+    }
+    @Published var groupingMode: MediaGroupingMode = .yearAndMonth {
+        didSet { recomputeFilteredAndGroupedMedia() }
+    }
     @Published var layoutMode: ViewLayoutMode = .grid
-    @Published var searchText: String = ""
+    @Published var searchText: String = "" {
+        didSet { recomputeFilteredAndGroupedMedia() }
+    }
 
     @Published var useFasterADBMode: Bool = true {
         didSet {
@@ -114,14 +126,17 @@ final class TransferCoordinator: ObservableObject {
     private var hostHeartbeatTask: Task<Void, Never>?
     private var finderRequestTask: Task<Void, Never>?
     private var mediaScanTask: Task<Void, Never>?
-    private var scanCancelFlag = false
+    private var activeScanToken: TransferCancelToken?
     private var transferTask: Task<Void, Never>?
     private var activeBatchCancelToken: TransferCancelToken?
     private var cancelRequested = false
+    private var isProcessingFinderPull = false
     private var hasShutDown = false
     private let heartbeatGate = HostHeartbeatGate()
     private var securityScopedDestination: URL?
     private var lastSyncedCatalogFingerprint: String = ""
+    private var thumbnailOrder: [String] = []
+    private static let maxCachedThumbnails = 400
     private var inFlightThumbnailIDs: Set<String> = []
     private var pendingAndroidThumbnailQueue: [MediaItem] = []
     private var androidThumbnailWorkerTask: Task<Void, Never>?
@@ -154,24 +169,59 @@ final class TransferCoordinator: ObservableObject {
         devices.first(where: { $0.id == selectedDeviceID })
     }
 
-    var filteredMediaItems: [MediaItem] {
+    var hasAndroidDevice: Bool {
+        !androidDevices.isEmpty
+    }
+
+    private func recomputeFilteredAndGroupedMedia() {
         let filtered = mediaItems.filter { item in
             switch filter {
             case .all: break
             case .photos: if item.kind != .photo { return false }
             case .videos: if item.kind != .video { return false }
             }
-            if let folder = selectedFolder, !folder.isEmpty {
-                if item.folderName.caseInsensitiveCompare(folder) != .orderedSame {
-                    return false
-                }
-            }
             if !searchText.isEmpty {
                 return item.filename.localizedCaseInsensitiveContains(searchText)
             }
             return true
         }
-        return sortItems(filtered, by: sortOption)
+        let sorted = sortItems(filtered, by: sortOption)
+        filteredMediaItems = sorted
+
+        guard groupingMode != .none else {
+            yearGroups = []
+            return
+        }
+
+        let calendar = Calendar.current
+        let byYear = Dictionary(grouping: sorted) { item in
+            calendar.component(.year, from: item.creationDate)
+        }
+        let ascending = (sortOption == .dateOldest)
+        let sortedYears = byYear.keys.sorted { ascending ? ($0 < $1) : ($0 > $1) }
+
+        yearGroups = sortedYears.map { year in
+            let yearItems = byYear[year] ?? []
+            let byMonth = Dictionary(grouping: yearItems) { item -> Date in
+                let comps = calendar.dateComponents([.year, .month], from: item.creationDate)
+                return calendar.date(from: comps) ?? item.creationDate
+            }
+            let sortedMonths = byMonth.keys.sorted { ascending ? ($0 < $1) : ($0 > $1) }
+            let monthSections = sortedMonths.map { monthDate in
+                TimelineSection(
+                    id: "\(year)-\(monthDate.timeIntervalSince1970)",
+                    date: monthDate,
+                    title: Self.monthYearFormatter.string(from: monthDate),
+                    items: byMonth[monthDate] ?? []
+                )
+            }
+            return YearTimelineGroup(
+                year: year,
+                title: "\(year)",
+                items: yearItems,
+                months: monthSections
+            )
+        }
     }
 
     private func sortItems(_ items: [MediaItem], by option: MediaSortOption) -> [MediaItem] {
@@ -219,19 +269,6 @@ final class TransferCoordinator: ObservableObject {
         }
     }
 
-    var photoCount: Int {
-        mediaItems.filter { $0.kind == .photo }.count
-    }
-
-    var videoCount: Int {
-        mediaItems.filter { $0.kind == .video }.count
-    }
-
-    var totalVisibleSizeText: String {
-        let total = filteredMediaItems.reduce(Int64(0)) { $0 + $1.fileSize }
-        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-    }
-
     var selectedTotalSizeText: String {
         let total = filteredMediaItems
             .filter { selectedItemIDs.contains($0.id) }
@@ -241,42 +278,6 @@ final class TransferCoordinator: ObservableObject {
 
     var abbreviatedDestinationPath: String {
         SharedConstants.abbreviatedDisplayPath(for: destinationURL)
-    }
-
-    /// Groups visible media chronologically by Year (with nested Year + Month sections),
-    /// preserving the active macOS sort option within every year and month.
-    var yearGroups: [YearTimelineGroup] {
-        let calendar = Calendar.current
-        let visible = filteredMediaItems
-        let byYear = Dictionary(grouping: visible) { item in
-            calendar.component(.year, from: item.creationDate)
-        }
-
-        let ascending = (sortOption == .dateOldest)
-        let sortedYears = byYear.keys.sorted { ascending ? ($0 < $1) : ($0 > $1) }
-
-        return sortedYears.map { year in
-            let yearItems = sortItems(byYear[year] ?? [], by: sortOption)
-            let byMonth = Dictionary(grouping: yearItems) { item -> Date in
-                let comps = calendar.dateComponents([.year, .month], from: item.creationDate)
-                return calendar.date(from: comps) ?? item.creationDate
-            }
-            let sortedMonths = byMonth.keys.sorted { ascending ? ($0 < $1) : ($0 > $1) }
-            let monthSections = sortedMonths.map { monthDate in
-                TimelineSection(
-                    id: "\(year)-\(monthDate.timeIntervalSince1970)",
-                    date: monthDate,
-                    title: Self.monthYearFormatter.string(from: monthDate),
-                    items: sortItems(byMonth[monthDate] ?? [], by: sortOption)
-                )
-            }
-            return YearTimelineGroup(
-                year: year,
-                title: "\(year)",
-                items: yearItems,
-                months: monthSections
-            )
-        }
     }
 
     private static let monthYearFormatter: DateFormatter = {
@@ -364,11 +365,33 @@ final class TransferCoordinator: ObservableObject {
     }
 
     private func cancelMediaScan() {
-        scanCancelFlag = true
+        activeScanToken?.cancel()
+        activeScanToken = nil
         mediaScanTask?.cancel()
         mediaScanTask = nil
         isRefreshingMedia = false
         scanStatusText = ""
+    }
+
+    private func storeThumbnail(_ image: NSImage, for itemID: String) {
+        if thumbnails[itemID] == nil {
+            thumbnailOrder.append(itemID)
+            if thumbnailOrder.count > Self.maxCachedThumbnails {
+                let evicted = thumbnailOrder.removeFirst()
+                thumbnails.removeValue(forKey: evicted)
+            }
+        }
+        thumbnails[itemID] = image
+    }
+
+    private func clearThumbnailCache() {
+        androidThumbnailWorkerTask?.cancel()
+        androidThumbnailWorkerTask = nil
+        pendingAndroidThumbnailQueue.removeAll()
+        inFlightThumbnailIDs.removeAll()
+        thumbnails.removeAll()
+        thumbnailOrder.removeAll()
+        videoDurations.removeAll()
     }
 
     private func wireManagers() {
@@ -392,7 +415,28 @@ final class TransferCoordinator: ObservableObject {
 
         iPhoneManager.onThumbnailReceived = { [weak self] itemID, image in
             Task { @MainActor in
-                self?.thumbnails[itemID] = image
+                self?.inFlightThumbnailIDs.remove(itemID)
+                self?.storeThumbnail(image, for: itemID)
+            }
+        }
+
+        iPhoneManager.onThumbnailFailed = { [weak self] itemID in
+            Task { @MainActor in
+                self?.inFlightThumbnailIDs.remove(itemID)
+            }
+        }
+
+        iPhoneManager.onCatalogLoadingChanged = { [weak self] deviceID, isLoading in
+            Task { @MainActor in
+                guard let self, self.selectedDeviceID == deviceID else { return }
+                self.isRefreshingMedia = isLoading
+                self.scanStatusText = isLoading ? "Reading iPhone USB photo library…" : ""
+            }
+        }
+
+        iPhoneManager.onSessionError = { [weak self] message in
+            Task { @MainActor in
+                self?.bannerNotice = message
             }
         }
 
@@ -420,8 +464,14 @@ final class TransferCoordinator: ObservableObject {
         iPhoneManager.syncUSBPresence(hasAppleMobileDevice: hasAppleInitially)
 
         deviceRefreshTask = Task { [weak self] in
-            // Give CordedFileProvider a brief moment (~250ms) to release any standalone adb server on cold launch
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            // Wait cleanly (up to 2.0s) if CordedFileProvider's standalone `fp-adb` daemon is yielding USB
+            for _ in 0..<20 {
+                if !SharedConstants.isFPADBActiveMarkerPresent || Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            if !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
 
             while !Task.isCancelled {
                 guard let self else { return }
@@ -459,7 +509,7 @@ final class TransferCoordinator: ObservableObject {
         Task {
             await refreshAndroidDevices(forceReloadMedia: true)
             if let device = selectedDevice, device.kind == .iPhone {
-                mediaItems = iPhoneManager.mediaItems(for: device.id)
+                iPhoneManager.refreshDevice(id: device.id)
             }
         }
     }
@@ -475,9 +525,16 @@ final class TransferCoordinator: ObservableObject {
                     self.androidManager.stopADBPolling()
                     self.cancelMediaScan()
                     await self.refreshAndroidDevices(forceReloadMedia: true)
-                } else {
+                } else if self.hasAndroidDevice || live.state.isUnauthorized {
                     self.showADBSetupCard = true
-                    self.androidManager.startADBPolling()
+                    if case .unavailable = live.state {
+                        self.androidManager.stopADBPolling()
+                    } else {
+                        self.androidManager.startADBPolling()
+                    }
+                } else {
+                    self.showADBSetupCard = false
+                    self.androidManager.stopADBPolling()
                 }
             }
         } else {
@@ -488,6 +545,24 @@ final class TransferCoordinator: ObservableObject {
         }
     }
 
+    func toggleADBSetupCard() {
+        guard useFasterADBMode, !adbState.isAuthorized, hasAndroidDevice || adbState.isUnauthorized else {
+            showADBSetupCard = false
+            androidManager.stopADBPolling()
+            return
+        }
+        showADBSetupCard.toggle()
+        if showADBSetupCard {
+            if case .unavailable = adbState {
+                androidManager.stopADBPolling()
+            } else {
+                androidManager.startADBPolling()
+            }
+        } else {
+            androidManager.stopADBPolling()
+        }
+    }
+
     func dismissADBSetupCard() {
         showADBSetupCard = false
         if !adbState.isAuthorized {
@@ -495,15 +570,9 @@ final class TransferCoordinator: ObservableObject {
         }
     }
 
-    func selectFolder(_ folder: String?) {
-        selectedFolder = folder
-        guard let device = selectedDevice, device.kind == .android else { return }
-        // If user clicked a specific folder and we haven't scanned it yet (or want a focused scan), launch focused stream
-        if let folder, !mediaItems.contains(where: { $0.folderName.caseInsensitiveCompare(folder) == .orderedSame }) {
-            Task {
-                await loadMedia(for: device, force: true, folderFilter: folder)
-            }
-        }
+    func clearSearchAndFilters() {
+        searchText = ""
+        filter = .all
     }
 
     func refreshAndroidDevices(forceReloadMedia: Bool) async {
@@ -526,6 +595,10 @@ final class TransferCoordinator: ObservableObject {
         if discovery.adbState.isAuthorized {
             self.showADBSetupCard = false
             self.androidManager.stopADBPolling()
+        } else if self.androidDevices.isEmpty && !discovery.adbState.isUnauthorized {
+            // Stop polling and dismiss setup guide automatically if the Android phone was unplugged
+            self.showADBSetupCard = false
+            self.androidManager.stopADBPolling()
         }
 
         rebuildDeviceList()
@@ -534,7 +607,7 @@ final class TransferCoordinator: ObservableObject {
            let newAndroid = androidDevices.first,
            prev.id != newAndroid.id {
             selectedDeviceID = newAndroid.id
-            selectedFolder = nil
+            clearThumbnailCache()
             await loadMedia(for: newAndroid, force: true)
         } else if forceReloadMedia, let active = selectedDevice, active.kind == .android {
             await loadMedia(for: active, force: true)
@@ -544,6 +617,11 @@ final class TransferCoordinator: ObservableObject {
     private func rebuildDeviceList() {
         let combined = iPhoneDevices + androidDevices
         self.devices = combined
+
+        if androidDevices.isEmpty && !adbState.isUnauthorized {
+            showADBSetupCard = false
+            androidManager.stopADBPolling()
+        }
 
         if let currentID = selectedDeviceID, combined.contains(where: { $0.id == currentID }) {
             // Keep current selection; if it has no media loaded yet and isn't scanning, kick off load
@@ -556,13 +634,13 @@ final class TransferCoordinator: ObservableObject {
             }
         } else if let first = combined.first {
             selectedDeviceID = first.id
-            selectedFolder = nil
+            clearThumbnailCache()
             Task { await loadMedia(for: first, force: false) }
         } else {
             selectedDeviceID = nil
-            selectedFolder = nil
             mediaItems = []
             selectedItemIDs = []
+            clearThumbnailCache()
         }
 
         syncSharedCatalogToFinder()
@@ -572,8 +650,8 @@ final class TransferCoordinator: ObservableObject {
         if selectedDeviceID != device.id {
             cancelMediaScan()
             selectedDeviceID = device.id
-            selectedFolder = nil
             selectedItemIDs = []
+            clearThumbnailCache()
         }
         Task {
             await loadMedia(for: device, force: false)
@@ -599,7 +677,8 @@ final class TransferCoordinator: ObservableObject {
         }
 
         cancelMediaScan()
-        scanCancelFlag = false
+        let scanToken = TransferCancelToken()
+        activeScanToken = scanToken
         isRefreshingMedia = true
         scanStatusText = "Connecting to Android storage…"
         if folderFilter == nil {
@@ -611,6 +690,7 @@ final class TransferCoordinator: ObservableObject {
         if device.transport == .mtpFallback, let bus = device.mtpBusLocation, let devNum = device.mtpDevNum {
             do {
                 let info = try await androidManager.inspectMTPStorage(busLocation: bus, devNum: devNum)
+                guard !scanToken.isCancelled else { return }
                 storageMetadataByDevice[device.id] = (info.modelName, info.serial, info.volumes, info.rootFolders)
                 applyMetadata(for: device.id, model: info.modelName, serial: info.serial, volumes: info.volumes, folders: info.rootFolders)
 
@@ -622,13 +702,16 @@ final class TransferCoordinator: ObservableObject {
                 }
                 scanStatusText = "Scanning \(folderFilter ?? (info.rootFolders.first ?? "DCIM"))…"
             } catch {
-                bannerNotice = error.localizedDescription
-                isRefreshingMedia = false
-                scanStatusText = ""
+                if !scanToken.isCancelled {
+                    bannerNotice = error.localizedDescription
+                    isRefreshingMedia = false
+                    scanStatusText = ""
+                }
                 return
             }
         } else if device.transport == .adbTurbo {
             let volumes = await androidManager.inspectADBStorage(serial: device.serial)
+            guard !scanToken.isCancelled else { return }
             let folders = ["DCIM", "Pictures", "Movies", "Download"]
             storageMetadataByDevice[device.id] = (device.name, device.serial, volumes, folders)
             applyMetadata(for: device.id, model: device.name, serial: device.serial, volumes: volumes, folders: folders)
@@ -641,14 +724,15 @@ final class TransferCoordinator: ObservableObject {
 
         mediaScanTask = Task { [weak self] in
             guard let self else { return }
+            var wasTruncated = false
             do {
-                try await self.androidManager.streamMedia(
+                wasTruncated = try await self.androidManager.streamMedia(
                     for: device,
                     folderFilter: folderFilter,
-                    isCancelled: { self.scanCancelFlag },
+                    isCancelled: { scanToken.isCancelled },
                     onBatch: { batch in
                         Task { @MainActor [weak self] in
-                            guard let self, self.selectedDeviceID == targetDeviceID, !self.scanCancelFlag else { return }
+                            guard let self, self.selectedDeviceID == targetDeviceID, !scanToken.isCancelled else { return }
                             let fresh = batch.filter { seenIDs.insert($0.id).inserted }
                             guard !fresh.isEmpty else { return }
                             self.mediaItems.append(contentsOf: fresh)
@@ -661,14 +745,18 @@ final class TransferCoordinator: ObservableObject {
                     }
                 )
             } catch {
-                if !self.scanCancelFlag {
+                if !scanToken.isCancelled {
                     self.bannerNotice = error.localizedDescription
                 }
             }
 
+            guard !scanToken.isCancelled else { return }
             if self.selectedDeviceID == targetDeviceID {
                 self.isRefreshingMedia = false
                 self.scanStatusText = ""
+                if wasTruncated {
+                    self.bannerNotice = "MTP preview capped at 15,000 items or 5 subfolders deep. Enable ADB Turbo in Settings for full library access."
+                }
                 self.syncSharedCatalogToFinder()
                 // Kick off throttled real thumbnail extraction for the newest visible items
                 for item in self.filteredMediaItems.prefix(40) {
@@ -704,17 +792,20 @@ final class TransferCoordinator: ObservableObject {
     func loadThumbnailIfNeeded(for item: MediaItem) {
         guard thumbnails[item.id] == nil, !inFlightThumbnailIDs.contains(item.id) else { return }
 
-        // 1. If the file already exists in the destination folder, generate a crisp native
-        // AVAssetImageGenerator / QLThumbnailGenerator preview locally with zero USB traffic!
+        // 1. If the exact file already exists in the destination folder (matching filename + byte size),
+        // generate a crisp native AVAssetImageGenerator / QLThumbnailGenerator preview locally with zero USB traffic!
         let localCandidate = destinationURL.appendingPathComponent(item.sanitizedFilename, isDirectory: false)
-        if FileManager.default.fileExists(atPath: localCandidate.path) {
+        if FileManager.default.fileExists(atPath: localCandidate.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: localCandidate.path),
+           let localSize = attrs[.size] as? NSNumber,
+           (item.fileSize <= 0 || localSize.int64Value == item.fileSize) {
             inFlightThumbnailIDs.insert(item.id)
             Task { [weak self] in
                 guard let self else { return }
                 let img = await LocalMediaThumbnailer.generateThumbnail(for: localCandidate, isVideo: item.kind == .video)
                 let duration = item.kind == .video ? await LocalMediaThumbnailer.extractVideoDuration(for: localCandidate) : nil
                 self.inFlightThumbnailIDs.remove(item.id)
-                if let img { self.thumbnails[item.id] = img }
+                if let img { self.storeThumbnail(img, for: item.id) }
                 if let duration { self.videoDurations[item.id] = duration }
             }
             return
@@ -769,12 +860,12 @@ final class TransferCoordinator: ObservableObject {
                 case .androidMTP(let bus, let dev):
                     if let objectID = item.mtpObjectID,
                        let img = await self.androidManager.fetchMTPThumbnail(busLocation: bus, devNum: dev, objectID: objectID) {
-                        self.thumbnails[item.id] = img
+                        self.storeThumbnail(img, for: item.id)
                     }
                 case .androidADB(let serial):
                     if let remotePath = item.remotePath,
                        let img = await self.androidManager.fetchADBPhotoThumbnail(serial: serial, remotePath: remotePath) {
-                        self.thumbnails[item.id] = img
+                        self.storeThumbnail(img, for: item.id)
                     }
                 case .iPhone:
                     break
@@ -828,8 +919,15 @@ final class TransferCoordinator: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([destinationURL])
     }
 
-    private func ensureDestinationDirectoryExists() {
-        try? FileManager.default.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+    @discardableResult
+    private func ensureDestinationDirectoryExists() -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+            return true
+        } catch {
+            bannerNotice = "Destination folder \"\(abbreviatedDestinationPath)\" is unavailable (\(error.localizedDescription)). Choose another folder in Settings."
+            return false
+        }
     }
 
     private func saveDestinationBookmark(for url: URL) {
@@ -855,6 +953,9 @@ final class TransferCoordinator: ObservableObject {
         if url.startAccessingSecurityScopedResource() {
             securityScopedDestination = url
             destinationURL = url
+            if isStale {
+                saveDestinationBookmark(for: url)
+            }
         }
     }
 
@@ -862,12 +963,6 @@ final class TransferCoordinator: ObservableObject {
 
     func copySelectedToMac() {
         let targets = filteredMediaItems.filter { selectedItemIDs.contains($0.id) }
-        guard !targets.isEmpty else { return }
-        startCopyToMac(items: targets)
-    }
-
-    func copyAllToMac() {
-        let targets = filteredMediaItems
         guard !targets.isEmpty else { return }
         startCopyToMac(items: targets)
     }
@@ -883,29 +978,29 @@ final class TransferCoordinator: ObservableObject {
         progress.statusMessage = "Cancelling copy…"
     }
 
-    func exportSingleItemForDrag(_ item: MediaItem) async -> URL? {
-        ensureDestinationDirectoryExists()
-        cancelMediaScan()
-        let dragToken = TransferCancelToken()
-        do {
-            let result = try await transferSingleItem(
-                item,
-                into: destinationURL,
-                cancelGroup: dragToken.id,
-                isCancelled: { dragToken.isCancelled }
-            ) { _, _ in }
-            recordImportedItem(item, finalURL: result.finalURL)
-            return result.finalURL
-        } catch {
-            return nil
+    func exportSingleItemForDrag(_ item: MediaItem) async throws -> URL {
+        guard ensureDestinationDirectoryExists() else {
+            throw SafeTransferError.destinationNotDirectory
         }
+        if case .androidMTP = item.source {
+            cancelMediaScan()
+        }
+        let dragToken = TransferCancelToken()
+        let result = try await transferSingleItem(
+            item,
+            into: destinationURL,
+            cancelGroup: dragToken.id,
+            isCancelled: { dragToken.isCancelled }
+        ) { _, _ in }
+        recordImportedItem(item, finalURL: result.finalURL)
+        return result.finalURL
     }
 
     private func startCopyToMac(items: [MediaItem]) {
         guard !progress.isTransferring else { return }
         // Stop any background MTP scan so USB bandwidth goes 100% to file transfers
         cancelMediaScan()
-        ensureDestinationDirectoryExists()
+        guard ensureDestinationDirectoryExists() else { return }
 
         let batchToken = TransferCancelToken()
         activeBatchCancelToken = batchToken
@@ -938,10 +1033,14 @@ final class TransferCoordinator: ObservableObject {
                 }
             }
             var cumulativeCompletedBytes: Int64 = 0
+            var activeFileIndex = -1
 
             for (index, item) in items.enumerated() {
                 if batchToken.isCancelled || self.cancelRequested || Task.isCancelled { break }
 
+                activeFileIndex = index
+                let fileIdx = index
+                let baseCompletedBytes = cumulativeCompletedBytes
                 self.progress.currentFileName = item.sanitizedFilename
                 self.progress.currentFileBytes = 0
                 self.progress.currentFileTotalBytes = max(item.fileSize, 1)
@@ -955,20 +1054,22 @@ final class TransferCoordinator: ObservableObject {
                         isCancelled: { batchToken.isCancelled }
                     ) { sent, total in
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, activeFileIndex == fileIdx else { return }
                             self.progress.currentFileBytes = sent
                             self.progress.currentFileTotalBytes = max(total, 1)
-                            let totalBytes = cumulativeCompletedBytes + sent
+                            let totalBytes = baseCompletedBytes + sent
                             self.progress.totalBytesTransferred = totalBytes
                             let elapsed = max(Date().timeIntervalSince(startTime), 0.1)
                             self.progress.speedMBps = (Double(totalBytes) / 1_048_576.0) / elapsed
                         }
                     }
 
+                    activeFileIndex = -1
                     if result.skippedAsDuplicate {
                         self.progress.skippedDuplicates += 1
                     } else {
                         cumulativeCompletedBytes += item.fileSize
+                        self.progress.totalBytesTransferred = cumulativeCompletedBytes
                         self.recordImportedItem(item, finalURL: result.finalURL)
                     }
                     // Populate crisp native AVAsset / QuickLook preview right after copying
@@ -977,11 +1078,12 @@ final class TransferCoordinator: ObservableObject {
                     Task { [weak self] in
                         let thumb = await LocalMediaThumbnailer.generateThumbnail(for: copiedURL, isVideo: copiedItem.kind == .video)
                         let dur = copiedItem.kind == .video ? await LocalMediaThumbnailer.extractVideoDuration(for: copiedURL) : nil
-                        if let thumb { self?.thumbnails[copiedItem.id] = thumb }
+                        if let thumb { self?.storeThumbnail(thumb, for: copiedItem.id) }
                         if let dur { self?.videoDurations[copiedItem.id] = dur }
                     }
                     self.progress.completedFiles += 1
                 } catch {
+                    activeFileIndex = -1
                     if batchToken.isCancelled || self.cancelRequested || Task.isCancelled { break }
                     self.progress.failedFiles += 1
                     self.progress.completedFiles += 1
@@ -1140,12 +1242,13 @@ final class TransferCoordinator: ObservableObject {
         finderCacheActionMessage = nil
 
         let domain = fileProviderDomain
+        let skipActiveBridgePurge = isProcessingFinderPull
         Task { [weak self] in
             guard let self else { return }
             let beforeBytes = self.finderCachedBytes
 
             let result = await Task.detached(priority: .userInitiated) { () -> (evicted: Int, busy: Int, resetDomain: Bool, clearedBridgeBytes: Int64) in
-                let clearedBridgeBytes = Self.purgeBridgeCacheDirectories()
+                let clearedBridgeBytes = skipActiveBridgePurge ? 0 : Self.purgeBridgeCacheDirectories()
                 guard let manager = NSFileProviderManager(for: domain) else {
                     return (0, 0, false, clearedBridgeBytes)
                 }
@@ -1166,6 +1269,10 @@ final class TransferCoordinator: ObservableObject {
                     } else if let nsErr = err as NSError? {
                         if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(EBUSY) {
                             busyCount += 1
+                        } else if nsErr.domain == NSFileProviderErrorDomain &&
+                                    nsErr.code == NSFileProviderError.noSuchItem.rawValue {
+                            // Item was already auto-evicted before our call; do not trigger domain reset
+                            evictedCount += 1
                         } else if nsErr.domain == NSFileProviderErrorDomain &&
                                     (nsErr.code == NSFileProviderError.nonEvictable.rawValue ||
                                      nsErr.code == NSFileProviderError.nonEvictableChildren.rawValue ||
@@ -1240,7 +1347,7 @@ final class TransferCoordinator: ObservableObject {
     private nonisolated static func measureBridgeCacheBytes() -> Int64 {
         let dirs = [
             SharedConstants.finderStagingDirectoryURL,
-            SharedConstants.importedMirrorDirectoryURL
+            SharedConstants.existingLegacyMirrorDirectoryURL
         ].compactMap { $0 }
 
         var total: Int64 = 0
@@ -1267,7 +1374,6 @@ final class TransferCoordinator: ObservableObject {
         let freed = measureBridgeCacheBytes()
         let dirs = [
             SharedConstants.finderStagingDirectoryURL,
-            SharedConstants.importedMirrorDirectoryURL,
             SharedConstants.finderRequestsDirectoryURL,
             SharedConstants.finderResponsesDirectoryURL
         ].compactMap { $0 }
@@ -1278,6 +1384,9 @@ final class TransferCoordinator: ObservableObject {
             for itemURL in items {
                 try? fm.removeItem(at: itemURL)
             }
+        }
+        if let legacyMirror = SharedConstants.existingLegacyMirrorDirectoryURL {
+            try? fm.removeItem(at: legacyMirror)
         }
         return freed
     }
@@ -1382,6 +1491,9 @@ final class TransferCoordinator: ObservableObject {
         decoder.dateDecodingStrategy = .iso8601
         let encoder = JSONEncoder()
 
+        isProcessingFinderPull = true
+        defer { isProcessingFinderPull = false }
+
         for fileURL in files where fileURL.pathExtension == "json" {
             guard let data = try? Data(contentsOf: fileURL),
                   let req = try? decoder.decode(FinderPullRequest.self, from: data) else {
@@ -1485,10 +1597,14 @@ final class TransferCoordinator: ObservableObject {
             )
         }
 
+        let multiDevice = devices.count > 1
         var sharedMedia: [SharedMediaRecord] = []
         for device in devices {
             let items = mediaCacheByDevice[device.id] ?? []
+            let devicePrefix = multiDevice ? SafeFileTransfer.sanitizeFilename(device.name) : nil
             for item in items {
+                let baseFolder = relativeFolderPath(for: item)
+                let finalFolder = devicePrefix.map { "\($0)/\(baseFolder)" } ?? baseFolder
                 sharedMedia.append(SharedMediaRecord(
                     id: item.id,
                     deviceID: item.deviceID,
@@ -1497,16 +1613,20 @@ final class TransferCoordinator: ObservableObject {
                     fileSize: item.fileSize,
                     creationDate: item.creationDate,
                     localRelativePath: nil,
-                    folderPath: relativeFolderPath(for: item)
+                    folderPath: finalFolder
                 ))
             }
         }
 
-        let fingerprint = [
-            summaries.map { "\($0.id):\($0.itemCount):\($0.transport.rawValue)" }.joined(separator: ","),
-            "media=\(sharedMedia.count)",
-            "unauth=\(adbState.isUnauthorized)"
-        ].joined(separator: "|")
+        var fpHasher = SHA256()
+        for summary in summaries {
+            fpHasher.update(data: Data("\(summary.id):\(summary.itemCount):\(summary.transport.rawValue)\n".utf8))
+        }
+        fpHasher.update(data: Data("unauth=\(adbState.isUnauthorized)|dest=\(destinationURL.lastPathComponent)\n".utf8))
+        for rec in sharedMedia {
+            fpHasher.update(data: Data("\(rec.id)|\(rec.folderPath)|\(rec.fileSize)\n".utf8))
+        }
+        let fingerprint = fpHasher.finalize().map { String(format: "%02x", $0) }.joined()
 
         guard fingerprint != lastSyncedCatalogFingerprint else { return }
         lastSyncedCatalogFingerprint = fingerprint

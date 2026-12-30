@@ -184,13 +184,15 @@ struct FloatingActionPillView: View {
             }
 
             GeometryReader { geo in
+                let rawFraction = coordinator.progress.overallFraction
+                let clamped = rawFraction.isFinite ? min(1.0, max(0.0, rawFraction)) : 0.0
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(Color.primary.opacity(scheme == .dark ? 0.14 : 0.10))
                     Capsule()
                         .fill(PDTheme.selectionRing)
-                        .frame(width: max(8, geo.size.width * coordinator.progress.overallFraction))
-                        .animation(.linear(duration: 0.15), value: coordinator.progress.overallFraction)
+                        .frame(width: min(geo.size.width, max(8, geo.size.width * clamped)))
+                        .animation(.linear(duration: 0.15), value: clamped)
                 }
             }
             .frame(height: 3.5)

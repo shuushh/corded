@@ -12,10 +12,14 @@ struct HeroDeviceStripView: View {
 
     var body: some View {
         let innerWidth = max(320, availableWidth - 40)
-        ViewThatFits(in: .horizontal) {
-            wideSingleRowBar
-            compactTwoRowBar(condensedUtility: false)
-            compactTwoRowBar(condensedUtility: true)
+        Group {
+            if availableWidth >= 1060 {
+                wideSingleRowBar
+            } else if availableWidth >= 820 {
+                compactTwoRowBar(condensedUtility: false)
+            } else {
+                compactTwoRowBar(condensedUtility: true)
+            }
         }
         .frame(width: innerWidth, alignment: .leading)
         .padding(.horizontal, 20)
@@ -191,8 +195,11 @@ struct HeroDeviceStripView: View {
                 glowing: true
             )
         case .mtpFallback:
-            if coordinator.adbState.isUnauthorized {
+            if let unauthSerial = coordinator.adbState.unauthorizedSerial,
+               (device.serial == unauthSerial || coordinator.devices.filter({ $0.kind == .android }).count == 1) {
                 StatusGlowPill(label: "Tap Allow", tint: PDTheme.warningAmber, glowing: true)
+            } else if coordinator.adbState.isUnavailable {
+                StatusGlowPill(label: "MTP (ADB N/A)", tint: PDTheme.warningAmber, glowing: false)
             } else {
                 StatusGlowPill(label: "MTP", tint: PDTheme.mtpNeutral, glowing: false)
             }
@@ -231,6 +238,18 @@ struct HeroDeviceStripView: View {
                     .frame(width: compact ? 80 : 112, height: 3.5)
                 }
                 .fixedSize()
+                .help(device.storageVolumes.map(\.formattedSummary).joined(separator: "\n"))
+
+                if device.storageVolumes.count > 1 {
+                    Text("+\(device.storageVolumes.count - 1) SD")
+                        .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(PDTheme.pillSurface(scheme)))
+                        .overlay(Capsule().strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75))
+                        .help(device.storageVolumes.map(\.formattedSummary).joined(separator: "\n"))
+                }
             }
 
             HStack(spacing: 5) {
@@ -441,6 +460,8 @@ struct HeroDeviceStripView: View {
             iconButton(systemName: "arrow.clockwise", help: "Rescan USB Devices") {
                 coordinator.refreshAllDevices()
             }
+            .disabled(coordinator.isRefreshingMedia || coordinator.progress.isTransferring)
+            .opacity((coordinator.isRefreshingMedia || coordinator.progress.isTransferring) ? 0.45 : 1.0)
 
             Button {
                 showSettingsPopover.toggle()
@@ -459,11 +480,16 @@ struct HeroDeviceStripView: View {
                     .padding(.vertical, 5.5)
                     .background(
                         Capsule()
-                            .fill(showSettingsPopover ? PDTheme.pillSurface(scheme).opacity(1.8) : PDTheme.pillSurface(scheme))
+                            .fill(showSettingsPopover
+                                  ? PDTheme.selectionRing.opacity(scheme == .dark ? 0.22 : 0.16)
+                                  : PDTheme.pillSurface(scheme))
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(PDTheme.hairline(scheme), lineWidth: 0.75)
+                            .strokeBorder(
+                                showSettingsPopover ? PDTheme.selectionRing.opacity(0.45) : PDTheme.hairline(scheme),
+                                lineWidth: 0.75
+                            )
                     )
 
                     if coordinator.adbState.isUnauthorized {

@@ -197,7 +197,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 )
             }
             items.append(contentsOf: snapshot.mediaItems.map { FileProviderItem(bridgeMediaRecord: $0) })
-            return items
+            return Self.deduplicateByID(items)
         }
 
         return currentRootItems()
@@ -227,7 +227,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 )
             }
             items.append(contentsOf: directFiles.map { FileProviderItem(bridgeMediaRecord: $0) })
-            return items
+            return Self.deduplicateByID(items)
         }
 
         guard case let .authorized(serial, _) = client.detectStatus() else {
@@ -236,10 +236,16 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         let remoteDir = CordedItemID.remoteADBPath(for: norm)
         do {
             let entries = try client.listDirectoryThrowing(serial: serial, remoteDirectory: remoteDir)
-            return entries.map { FileProviderItem(remoteEntry: $0) }
+            return Self.deduplicateByID(entries.map { FileProviderItem(remoteEntry: $0) })
         } catch {
             throw NSFileProviderError(.serverUnreachable)
         }
+    }
+
+    private static func deduplicateByID(_ items: [FileProviderItem]) -> [FileProviderItem] {
+        var seen = Set<String>()
+        seen.reserveCapacity(items.count)
+        return items.filter { seen.insert($0.itemIdentifier.rawValue).inserted }
     }
 
     static func folderVersionStats(

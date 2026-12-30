@@ -4,8 +4,10 @@ struct SettingsPopoverView: View {
     @ObservedObject var coordinator: TransferCoordinator
     var onOpenSupport: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 14) {
             // Destination Folder Section
             VStack(alignment: .leading, spacing: 8) {
@@ -51,22 +53,34 @@ struct SettingsPopoverView: View {
                             StatusGlowPill(label: "ADB Turbo Ready", tint: PDTheme.adbTurbo, glowing: true)
                         } else if coordinator.adbState.isUnauthorized {
                             StatusGlowPill(label: "Tap Allow on Phone", tint: PDTheme.warningAmber, glowing: true)
+                        } else if coordinator.adbState.isUnavailable {
+                            StatusGlowPill(label: "ADB Unavailable", tint: PDTheme.warningAmber, glowing: false)
                         } else {
                             StatusGlowPill(label: "MTP Plug-and-Play Active", tint: PDTheme.mtpNeutral, glowing: false)
                         }
 
                         Spacer()
 
-                        if !coordinator.adbState.isAuthorized {
+                        if coordinator.useFasterADBMode,
+                           !coordinator.adbState.isAuthorized,
+                           (coordinator.hasAndroidDevice || coordinator.adbState.isUnauthorized || coordinator.adbState.isUnavailable) {
                             Button(coordinator.showADBSetupCard ? "Hide Guide" : "Setup Guide") {
                                 withAnimation(.snappy(duration: 0.2)) {
-                                    coordinator.showADBSetupCard.toggle()
+                                    coordinator.toggleADBSetupCard()
                                 }
+                                dismiss()
                             }
                             .font(.system(size: 11, weight: .medium))
                             .buttonStyle(.plain)
                             .foregroundStyle(PDTheme.selectionRing)
                         }
+                    }
+
+                    if let reason = coordinator.adbState.unavailableReason {
+                        Text(reason)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(10)
@@ -98,7 +112,7 @@ struct SettingsPopoverView: View {
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .lineLimit(1)
                         Spacer()
-                        Text("Auto-evict 30s")
+                        Text("Auto-evict \(Int(SharedConstants.FinderCachePolicy.autoEvictDelaySeconds))s")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(PDTheme.adbTurbo)
                             .padding(.horizontal, 6.5)
@@ -210,7 +224,9 @@ struct SettingsPopoverView: View {
             .padding(.top, 2)
         }
         .padding(16)
+        }
         .frame(width: 315)
+        .frame(maxHeight: 560)
         .onAppear {
             coordinator.finderCacheActionMessage = nil
             Task { await coordinator.refreshFinderCacheMetrics() }

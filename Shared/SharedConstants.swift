@@ -53,8 +53,9 @@ enum SharedConstants {
 
     /// Resolves a verified writable shared directory accessible by BOTH `Corded.app` and `CordedFileProvider.appex`.
     /// Uses the App Group container when provisioned/writable; under ad-hoc local signing (where macOS
-    /// blocks writes inside `~/Library/Group Containers/group.*`), seamlessly uses the hidden
-    /// `~/Pictures/Corded/.corded_bridge` folder entitled via `com.apple.security.assets.pictures.read-write`.
+    /// blocks writes inside `~/Library/Group Containers/group.*`), uses the hidden
+    /// `~/Pictures/.corded_bridge` folder (outside `~/Pictures/Corded`, so deleting copied media folders
+    /// never wipes the live IPC bridge or Android USB Debugging RSA keypair).
     static let sharedContainerURL: URL? = {
         let fm = FileManager.default
         if let groupURL = fm.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) {
@@ -64,8 +65,11 @@ enum SharedConstants {
             }
         }
 
-        let picturesBridge = defaultDestinationURL.appendingPathComponent(".corded_bridge", isDirectory: true)
+        let picturesBridge = realUserHomeURL
+            .appendingPathComponent("Pictures", isDirectory: true)
+            .appendingPathComponent(".corded_bridge", isDirectory: true)
         if ensureDirectoryWritable(picturesBridge) {
+            migrateLegacyBridgeADBKeyIfNeeded(into: picturesBridge)
             return picturesBridge
         }
 
@@ -76,6 +80,28 @@ enum SharedConstants {
         }
         return fallback
     }()
+
+    /// One-time migration of the shared Android RSA `adbkey` from the legacy
+    /// `~/Pictures/Corded/.corded_bridge/adb-home` location so users do not need to re-approve USB Debugging.
+    private static func migrateLegacyBridgeADBKeyIfNeeded(into newBridge: URL) {
+        let fm = FileManager.default
+        let legacyBridge = defaultDestinationURL.appendingPathComponent(".corded_bridge", isDirectory: true)
+        let legacyADBHome = legacyBridge.appendingPathComponent("adb-home", isDirectory: true)
+        let newADBHome = newBridge.appendingPathComponent("adb-home", isDirectory: true)
+
+        guard fm.fileExists(atPath: legacyADBHome.path) else { return }
+        if !fm.fileExists(atPath: newADBHome.appendingPathComponent("adbkey").path) {
+            try? fm.createDirectory(at: newADBHome, withIntermediateDirectories: true)
+            if let files = try? fm.contentsOfDirectory(at: legacyADBHome, includingPropertiesForKeys: nil) {
+                for src in files {
+                    let dst = newADBHome.appendingPathComponent(src.lastPathComponent, isDirectory: false)
+                    if !fm.fileExists(atPath: dst.path) {
+                        try? fm.copyItem(at: src, to: dst)
+                    }
+                }
+            }
+        }
+    }
 
     private static func ensureDirectoryWritable(_ dir: URL) -> Bool {
         let fm = FileManager.default
@@ -94,11 +120,11 @@ enum SharedConstants {
         sharedContainerURL?.appendingPathComponent(catalogFilename, isDirectory: false)
     }
 
-    static var importedMirrorDirectoryURL: URL? {
+    /// Returns the legacy `CopiedMirror` directory URL ONLY if it already exists on disk (never recreates it).
+    static var existingLegacyMirrorDirectoryURL: URL? {
         guard let base = sharedContainerURL else { return nil }
         let dir = base.appendingPathComponent(importedMirrorFolderName, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        return FileManager.default.fileExists(atPath: dir.path) ? dir : nil
     }
 
     /// Shared directory for `adbkey` / `adbkey.pub` so both Corded.app and CordedFileProvider
@@ -154,6 +180,30 @@ enum SharedConstants {
             return false
         }
         return Date().timeIntervalSince(modDate) < 15.0
+    }
+
+    /// Marker indicating `CordedFileProvider`'s standalone `fp-adb` daemon currently owns USB ADB.
+    /// Allows `Corded.app` on launch to wait cleanly until `fp-adb` finishes yielding USB.
+    static var fpADBActiveMarkerURL: URL? {
+        sharedContainerURL?.appendingPathComponent("fp_adb_active.marker", isDirectory: false)
+    }
+
+    static func setFPADBActiveMarker(_ active: Bool) {
+        guard let url = fpADBActiveMarkerURL else { return }
+        if active {
+            try? Data("\(getpid())".utf8).write(to: url, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    static var isFPADBActiveMarkerPresent: Bool {
+        guard let url = fpADBActiveMarkerURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modDate = attrs[.modificationDate] as? Date else {
+            return false
+        }
+        return Date().timeIntervalSince(modDate) < 60.0
     }
 
     /// Finder File Provider storage-protection limits shared by the extension and Settings UI.

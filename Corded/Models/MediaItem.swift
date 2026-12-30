@@ -1,6 +1,4 @@
-import AppKit
 import Foundation
-import ImageCaptureCore
 
 enum MediaSource: Equatable, Hashable {
     case iPhone(deviceID: String)
@@ -26,30 +24,16 @@ struct MediaItem: Identifiable, Hashable {
     }
 
     var formattedDate: String {
-        Self.dateFormatter.string(from: creationDate)
+        creationDate.formatted(date: .abbreviated, time: .shortened)
     }
 
     var shortTime: String {
-        Self.timeFormatter.string(from: creationDate)
+        creationDate.formatted(date: .omitted, time: .shortened)
     }
 
     var fileExtension: String {
         (sanitizedFilename as NSString).pathExtension.uppercased()
     }
-
-    private static let dateFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateStyle = .medium
-        df.timeStyle = .short
-        return df
-    }()
-
-    private static let timeFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateStyle = .none
-        df.timeStyle = .short
-        return df
-    }()
 }
 
 struct TimelineSection: Identifiable {
@@ -57,13 +41,17 @@ struct TimelineSection: Identifiable {
     let date: Date
     let title: String
     let items: [MediaItem]
+    let totalBytes: Int64
+    let formattedTotalSize: String
 
-    var totalBytes: Int64 {
-        items.reduce(0) { $0 + $1.fileSize }
-    }
-
-    var formattedTotalSize: String {
-        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    init(id: String, date: Date, title: String, items: [MediaItem]) {
+        self.id = id
+        self.date = date
+        self.title = title
+        self.items = items
+        let sum = items.reduce(Int64(0)) { $0 + $1.fileSize }
+        self.totalBytes = sum
+        self.formattedTotalSize = ByteCountFormatter.string(fromByteCount: sum, countStyle: .file)
     }
 }
 
@@ -72,15 +60,19 @@ struct YearTimelineGroup: Identifiable {
     let title: String
     let items: [MediaItem]
     let months: [TimelineSection]
+    let totalBytes: Int64
+    let formattedTotalSize: String
 
     var id: Int { year }
 
-    var totalBytes: Int64 {
-        items.reduce(0) { $0 + $1.fileSize }
-    }
-
-    var formattedTotalSize: String {
-        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    init(year: Int, title: String, items: [MediaItem], months: [TimelineSection]) {
+        self.year = year
+        self.title = title
+        self.items = items
+        self.months = months
+        let sum = items.reduce(Int64(0)) { $0 + $1.fileSize }
+        self.totalBytes = sum
+        self.formattedTotalSize = ByteCountFormatter.string(fromByteCount: sum, countStyle: .file)
     }
 }
 

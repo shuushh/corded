@@ -6,6 +6,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let client = FileProviderADBClient.shared
     private let downloadGuard = FinderDownloadGuard()
     private let evictionScheduler: FinderEvictionScheduler
+    private let bridgePollQueue = DispatchQueue(label: "com.corded.fileprovider.bridge-poll", qos: .userInitiated)
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
@@ -270,13 +271,25 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
         let deadline = Date().addingTimeInterval(120.0)
         let decoder = JSONDecoder()
-        while Date() < deadline {
+        let timer = DispatchSource.makeTimerSource(queue: bridgePollQueue)
+        var finished = false
+
+        func finishOnce(_ url: URL?, _ item: NSFileProviderItem?, _ error: (any Error)?) {
+            guard !finished else { return }
+            finished = true
+            timer.cancel()
+            completionHandler(url, item, error)
+        }
+
+        timer.schedule(deadline: .now() + 0.05, repeating: 0.12)
+        timer.setEventHandler {
             if progress.isCancelled {
                 try? FileManager.default.removeItem(at: reqURL)
                 try? FileManager.default.removeItem(at: respURL)
-                completionHandler(nil, nil, CocoaError(.userCancelled))
+                finishOnce(nil, nil, CocoaError(.userCancelled))
                 return
             }
+
             if FileManager.default.fileExists(atPath: respURL.path),
                let respData = try? Data(contentsOf: respURL),
                let resp = try? decoder.decode(FinderPullResponse.self, from: respData) {
@@ -288,12 +301,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     do {
                         try FileManager.default.moveItem(at: stagedURL, to: tempURL)
                         progress.completedUnitCount = 100
-                        completionHandler(tempURL, FileProviderItem(bridgeMediaRecord: rec), nil)
-                        return
+                        finishOnce(tempURL, FileProviderItem(bridgeMediaRecord: rec), nil)
                     } catch {
                         let detail = error.localizedDescription
                         SharedConstants.postFinderGuardNotice("Finder could not finalize \"\(rec.filename)\": \(detail)")
-                        completionHandler(nil, nil, NSError(
+                        finishOnce(nil, nil, NSError(
                             domain: NSFileProviderErrorDomain,
                             code: NSFileProviderError.cannotSynchronize.rawValue,
                             userInfo: [
@@ -301,13 +313,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                                 NSLocalizedFailureReasonErrorKey: detail
                             ]
                         ))
-                        return
                     }
                 } else {
                     let detail = resp.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let message = (detail?.isEmpty == false) ? detail! : "Could not fetch file from connected phone."
                     SharedConstants.postFinderGuardNotice("Finder could not download \"\(rec.filename)\": \(message)")
-                    completionHandler(nil, nil, NSError(
+                    finishOnce(nil, nil, NSError(
                         domain: NSFileProviderErrorDomain,
                         code: NSFileProviderError.cannotSynchronize.rawValue,
                         userInfo: [
@@ -315,23 +326,25 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                             NSLocalizedFailureReasonErrorKey: message
                         ]
                     ))
-                    return
                 }
+                return
             }
-            Thread.sleep(forTimeInterval: 0.12)
-        }
 
-        try? FileManager.default.removeItem(at: reqURL)
-        let timeoutMsg = "Timed out waiting for Corded to pull \"\(rec.filename)\" over USB."
-        SharedConstants.postFinderGuardNotice(timeoutMsg)
-        completionHandler(nil, nil, NSError(
-            domain: NSFileProviderErrorDomain,
-            code: NSFileProviderError.cannotSynchronize.rawValue,
-            userInfo: [
-                NSLocalizedDescriptionKey: timeoutMsg,
-                NSLocalizedFailureReasonErrorKey: timeoutMsg
-            ]
-        ))
+            if Date() >= deadline {
+                try? FileManager.default.removeItem(at: reqURL)
+                let timeoutMsg = "Timed out waiting for Corded to pull \"\(rec.filename)\" over USB."
+                SharedConstants.postFinderGuardNotice(timeoutMsg)
+                finishOnce(nil, nil, NSError(
+                    domain: NSFileProviderErrorDomain,
+                    code: NSFileProviderError.cannotSynchronize.rawValue,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: timeoutMsg,
+                        NSLocalizedFailureReasonErrorKey: timeoutMsg
+                    ]
+                ))
+            }
+        }
+        timer.resume()
     }
 
     private static func findBridgeRecord(relativePath norm: String, in snapshot: SharedCatalogSnapshot) -> SharedMediaRecord? {
@@ -345,6 +358,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
     // MARK: - Read-Only Safety Enforcement
 
+    private static var readOnlyError: NSError {
+        NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(EROFS),
+            userInfo: [
+                NSLocalizedDescriptionKey: "Corded phone folders are read-only. Copy files to your Mac to edit or delete them."
+            ]
+        )
+    }
+
     func createItem(
         basedOn itemTemplate: NSFileProviderItem,
         fields: NSFileProviderItemFields,
@@ -354,7 +377,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, (any Error)?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        completionHandler(nil, [], false, NSFileProviderError(.notAuthenticated))
+        completionHandler(nil, [], false, Self.readOnlyError)
         progress.completedUnitCount = 1
         return progress
     }
@@ -369,7 +392,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, (any Error)?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        completionHandler(nil, [], false, NSFileProviderError(.notAuthenticated))
+        completionHandler(nil, [], false, Self.readOnlyError)
         progress.completedUnitCount = 1
         return progress
     }
@@ -382,7 +405,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         completionHandler: @escaping ((any Error)?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        completionHandler(NSFileProviderError(.notAuthenticated))
+        completionHandler(Self.readOnlyError)
         progress.completedUnitCount = 1
         return progress
     }

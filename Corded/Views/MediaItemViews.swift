@@ -109,7 +109,7 @@ struct MediaGridItemView: View {
 
                     Spacer()
 
-                    if item.kind == .video && thumbnail != nil {
+                    if item.kind == .video && thumbnail != nil && !item.fileExtension.isEmpty {
                         Text(item.fileExtension)
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(.white.opacity(0.85))
@@ -121,7 +121,6 @@ struct MediaGridItemView: View {
             }
             .padding(8)
         }
-        .aspectRatio(4.0 / 3.0, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -284,10 +283,11 @@ struct MediaListRowView: View {
 
             Spacer()
 
-            Text(item.shortTime)
+            Text(item.formattedDate)
                 .font(.system(size: 11.5).monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 72, alignment: .trailing)
+                .lineLimit(1)
+                .frame(minWidth: 120, alignment: .trailing)
 
             Text(item.formattedSize)
                 .font(.system(size: 12, weight: .medium).monospacedDigit())
@@ -309,5 +309,6 @@ struct MediaListRowView: View {
         .onTapGesture(perform: onTap)
         .onAppear(perform: onAppearLoadThumbnail)
         .onDrag(onDragExport)
+        .help("\(item.sanitizedFilename) • \(item.formattedSize) • \(item.formattedDate)")
     }
 }

@@ -7,41 +7,57 @@ struct ADBSetupCardView: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let accent: Color = adbState.isUnavailable
+            ? PDTheme.warningAmber
+            : (adbState.isUnauthorized ? PDTheme.warningAmber : PDTheme.adbTurbo)
+
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 ZStack {
                     Circle()
-                        .fill((adbState.isUnauthorized ? PDTheme.warningAmber : PDTheme.adbTurbo).opacity(0.16))
+                        .fill(accent.opacity(0.16))
                         .frame(width: 28, height: 28)
-                    Image(systemName: adbState.isUnauthorized ? "checkmark.shield.fill" : "bolt.fill")
+                    Image(systemName: adbState.isUnavailable
+                          ? "exclamationmark.triangle.fill"
+                          : (adbState.isUnauthorized ? "checkmark.shield.fill" : "bolt.fill"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(adbState.isUnauthorized ? PDTheme.warningAmber : PDTheme.adbTurbo)
+                        .foregroundStyle(accent)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(adbState.isUnauthorized
-                         ? "Tap \"Allow\" on Your Android Phone"
-                         : "Enable ADB Turbo Mode for Fastest 4K/8K Transfers")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(adbState.isUnauthorized
-                         ? "USB Debugging detected. Approve the prompt on your phone to switch seamlessly."
-                         : "Using plug-and-play MTP right now. Complete these 3 steps for direct ADB speed:")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                    if let reason = adbState.unavailableReason {
+                        Text("ADB Turbo Unavailable")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("\(reason) — using plug-and-play MTP fallback instead.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(adbState.isUnauthorized
+                             ? "Tap \"Allow\" on Your Android Phone"
+                             : "Enable ADB Turbo Mode for Fastest 4K/8K Transfers")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(adbState.isUnauthorized
+                             ? "USB Debugging detected. Approve the prompt on your phone to switch seamlessly."
+                             : "Using plug-and-play MTP right now. Complete these 3 steps for direct ADB speed:")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()
 
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("Listening every 1.5s")
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                if !adbState.isUnavailable {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Listening every 1.5s")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(PDTheme.pillSurface(scheme)))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(PDTheme.pillSurface(scheme)))
 
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
@@ -54,32 +70,34 @@ struct ADBSetupCardView: View {
                 .help("Dismiss setup guide")
             }
 
-            HStack(alignment: .top, spacing: 10) {
-                stepBadge(
-                    number: "1",
-                    title: "Enable Developer Options",
-                    detail: "Settings → About phone → tap Build number 7 times.",
-                    highlighted: !adbState.isUnauthorized
-                )
-                stepBadge(
-                    number: "2",
-                    title: "Turn On USB Debugging",
-                    detail: "Settings → System → Developer options → USB debugging.",
-                    highlighted: !adbState.isUnauthorized
-                )
-                stepBadge(
-                    number: "3",
-                    title: "Tap \"Allow\" on Phone",
-                    detail: "Approve the prompt—Corded switches automatically with no replug.",
-                    highlighted: adbState.isUnauthorized
-                )
+            if !adbState.isUnavailable {
+                HStack(alignment: .top, spacing: 10) {
+                    stepBadge(
+                        number: "1",
+                        title: "Enable Developer Options",
+                        detail: "Settings → About phone → tap Build number 7 times.",
+                        highlighted: !adbState.isUnauthorized
+                    )
+                    stepBadge(
+                        number: "2",
+                        title: "Turn On USB Debugging",
+                        detail: "Settings → System → Developer options → USB debugging.",
+                        highlighted: !adbState.isUnauthorized
+                    )
+                    stepBadge(
+                        number: "3",
+                        title: "Tap \"Allow\" on Phone",
+                        detail: "Approve the prompt—Corded switches automatically with no replug.",
+                        highlighted: adbState.isUnauthorized
+                    )
+                }
             }
         }
         .padding(14)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder((adbState.isUnauthorized ? PDTheme.warningAmber : PDTheme.adbTurbo).opacity(0.32), lineWidth: 1)
+                .strokeBorder(accent.opacity(0.32), lineWidth: 1)
         )
     }
 
