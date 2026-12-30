@@ -13,6 +13,62 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     private static var anchorOrder: [String] = []
     private static let maxCachedAnchors = 64
 
+    /// Seeded list of common Android/iPhone root folder IDs + status notes so even folders created
+    /// in an earlier extension process are always explicitly deleted on device switch.
+    private static let seededRootItemIDs: Set<String> = {
+        let commonFolders = [
+            "DCIM", "Pictures", "Movies", "Download", "Downloads",
+            "Documents", "Music", "Recordings", "Podcasts", "Audiobooks",
+            "Alarms", "Notifications", "Ringtones", "Media"
+        ]
+        var ids = Set(commonFolders.map { CordedItemID.folder(relativePath: $0).providerIdentifier.rawValue })
+        ids.insert(CordedItemID.disconnectedRawID)
+        ids.insert(CordedItemID.unauthorizedRawID)
+        return ids
+    }()
+
+    private static var knownRootIDsFileURL: URL? {
+        SharedConstants.sharedContainerURL?.appendingPathComponent("fp_known_root_ids.json", isDirectory: false)
+    }
+
+    private static func loadKnownRootIDs() -> Set<String> {
+        var ids = seededRootItemIDs
+        if let url = knownRootIDsFileURL,
+           let data = try? Data(contentsOf: url),
+           let saved = try? JSONDecoder().decode([String].self, from: data) {
+            ids.formUnion(saved)
+        }
+        return ids
+    }
+
+    private static func recordKnownRootIDs(_ newIDs: Set<String>) {
+        guard !newIDs.isEmpty else { return }
+        anchorCacheLock.withLock {
+            var merged = loadKnownRootIDs()
+            let beforeCount = merged.count
+            merged.formUnion(newIDs)
+            guard merged.count != beforeCount, let url = knownRootIDsFileURL else { return }
+            if let data = try? JSONEncoder().encode(Array(merged).sorted()) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    static func rootContainerVersionTag(using client: FileProviderADBClient = .shared) -> String {
+        let enumerator = FileProviderEnumerator(enumeratedItemIdentifier: .rootContainer)
+        let items = enumerator.currentRootItems()
+        let devTag = enumerator.currentDeviceTag()
+        var hasher = SHA256()
+        for item in items.sorted(by: { $0.itemIdentifier.rawValue < $1.itemIdentifier.rawValue }) {
+            hasher.update(data: Data(item.itemIdentifier.rawValue.utf8))
+            hasher.update(data: Data([0x1F]))
+            hasher.update(data: item.itemVersion.contentVersion)
+            hasher.update(data: Data([0x0A]))
+        }
+        let digest = hasher.finalize().prefix(6).map { String(format: "%02x", $0) }.joined()
+        return "root-v8-\(devTag)-\(digest)-n\(items.count)"
+    }
+
     init(enumeratedItemIdentifier: NSFileProviderItemIdentifier) {
         self.enumeratedItemIdentifier = enumeratedItemIdentifier
         super.init()
@@ -52,14 +108,15 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             guard let self else { return }
             let prevRaw = String(data: anchor.rawValue, encoding: .utf8) ?? ""
             let currItems: [FileProviderItem]
+            let currDevTag: String
             do {
-                currItems = try self.resolveItemsForCurrentContainer()
+                (currItems, currDevTag) = try self.resolveItemsAndDeviceTagForCurrentContainer()
             } catch {
                 observer.finishEnumeratingWithError(error)
                 return
             }
 
-            let newAnchor = self.makeAnchor(from: currItems)
+            let newAnchor = self.makeAnchor(from: currItems, deviceTag: currDevTag)
             let newRaw = String(data: newAnchor.rawValue, encoding: .utf8) ?? ""
 
             guard prevRaw != newRaw else {
@@ -67,19 +124,86 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 return
             }
 
-            // Look up the exact full previous ID set for `prevRaw`. If the anchor predates this
-            // extension process (or is a legacy truncated `v6|` anchor), or if the delta is very large,
-            // expire the anchor so `fileproviderd` performs a clean paginated full re-enumeration.
-            guard let prevIDs = Self.cachedIDs(forAnchor: prevRaw),
+            let currIDs = Set(currItems.map { $0.itemIdentifier.rawValue })
+            let isRootOrWorkingSet = (self.enumeratedItemIdentifier == .rootContainer || self.enumeratedItemIdentifier == .workingSet)
+
+            // For `.rootContainer` and `.workingSet`, ALWAYS explicitly delete any stale root folder IDs
+            // or status notes (persisted across extension restarts) that are no longer in the active root!
+            // In macOS FPFS, `.syncAnchorExpired` on `.workingSet` alone does NOT delete stale root folders
+            // created by an earlier extension process — explicit `didDeleteItems` guarantees immediate removal.
+            var staleRootDeletes: [NSFileProviderItemIdentifier] = []
+            if isRootOrWorkingSet {
+                let liveRootIDs = Set(self.currentRootItems().map { $0.itemIdentifier.rawValue })
+                Self.recordKnownRootIDs(liveRootIDs)
+                let allKnownRootIDs = Self.loadKnownRootIDs()
+                staleRootDeletes = allKnownRootIDs
+                    .subtracting(liveRootIDs)
+                    .map { NSFileProviderItemIdentifier($0) }
+            }
+
+            // `.rootContainer` always has a small number of top-level items — deliver exact deletions +
+            // updates directly instead of expiring, so Finder immediately clears old Android folders.
+            if self.enumeratedItemIdentifier == .rootContainer {
+                var deleted = staleRootDeletes
+                if let prevIDs = Self.cachedIDs(forAnchor: prevRaw) {
+                    deleted.append(contentsOf: prevIDs.subtracting(currIDs).map { NSFileProviderItemIdentifier($0) })
+                }
+                let uniqueDeleted = Array(Set(deleted))
+                if !uniqueDeleted.isEmpty {
+                    observer.didDeleteItems(withIdentifiers: uniqueDeleted)
+                }
+                if !currItems.isEmpty {
+                    observer.didUpdate(currItems)
+                }
+                observer.finishEnumeratingChanges(upTo: newAnchor, moreComing: false)
+                return
+            }
+
+            // For `.workingSet`, if we have stale root items to delete and the new working set is too
+            // large to send in a single batch (>500 items, e.g. a 17,000-photo iPhone), deliver the
+            // deletions first with an intermediate anchor (`moreComing: true`), then expire on the next
+            // call so `fileproviderd` paginates all new items cleanly via `enumerateItems`.
+            let isPostClearAnchor = prevRaw.hasPrefix("v8|cleared|\(currDevTag)|")
+            if self.enumeratedItemIdentifier == .workingSet,
+               !isPostClearAnchor,
+               !staleRootDeletes.isEmpty,
+               currItems.count > Self.pageSize {
+                observer.didDeleteItems(withIdentifiers: Array(Set(staleRootDeletes)))
+                let clearedAnchor = NSFileProviderSyncAnchor(Data("v8|cleared|\(currDevTag)|\(UUID().uuidString.prefix(8))".utf8))
+                observer.finishEnumeratingChanges(upTo: clearedAnchor, moreComing: true)
+                return
+            }
+
+            // Whenever the connected device/mode changes (or anchor isn't cached / delta is huge),
+            // expire the sync anchor so `fileproviderd` performs a clean paginated re-enumeration.
+            let prevDevTag = Self.extractDeviceTag(fromAnchor: prevRaw)
+            if self.enumeratedItemIdentifier == .workingSet && currItems.count <= Self.pageSize {
+                // Small working set (e.g., empty iPhone, disconnected, or standalone ADB): deliver exact
+                // root deletions + live items directly without requiring a separate re-enumeration roundtrip.
+                var deleted = staleRootDeletes
+                if let prevIDs = Self.cachedIDs(forAnchor: prevRaw) {
+                    deleted.append(contentsOf: prevIDs.subtracting(currIDs).map { NSFileProviderItemIdentifier($0) })
+                }
+                let uniqueDeleted = Array(Set(deleted))
+                if !uniqueDeleted.isEmpty {
+                    observer.didDeleteItems(withIdentifiers: uniqueDeleted)
+                }
+                if !currItems.isEmpty {
+                    observer.didUpdate(currItems)
+                }
+                observer.finishEnumeratingChanges(upTo: newAnchor, moreComing: false)
+                return
+            }
+
+            guard let prevDevTag,
+                  prevDevTag == currDevTag,
+                  let prevIDs = Self.cachedIDs(forAnchor: prevRaw),
                   currItems.count <= Self.pageSize else {
                 observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                 return
             }
 
-            let currIDs = Set(currItems.map { $0.itemIdentifier.rawValue })
             var deleted = prevIDs.subtracting(currIDs).map { NSFileProviderItemIdentifier($0) }
-
-            // Always ensure stale status notes are deleted when real phone folders are active
             if !currIDs.contains(CordedItemID.disconnectedRawID) {
                 deleted.append(CordedItemID.statusNote(isUnauthorized: false).providerIdentifier)
             }
@@ -104,26 +228,66 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 completionHandler(nil)
                 return
             }
-            guard let items = try? self.resolveItemsForCurrentContainer() else {
+            guard let (items, devTag) = try? self.resolveItemsAndDeviceTagForCurrentContainer() else {
                 completionHandler(nil)
                 return
             }
-            completionHandler(self.makeAnchor(from: items))
+            completionHandler(self.makeAnchor(from: items, deviceTag: devTag))
         }
     }
 
     private func resolveItemsForCurrentContainer() throws -> [FileProviderItem] {
+        try resolveItemsAndDeviceTagForCurrentContainer().items
+    }
+
+    private func resolveItemsAndDeviceTagForCurrentContainer() throws -> (items: [FileProviderItem], deviceTag: String) {
+        let devTag = currentDeviceTag()
         if enumeratedItemIdentifier == .rootContainer {
-            return currentRootItems()
+            return (currentRootItems(), devTag)
         }
         if enumeratedItemIdentifier == .workingSet {
-            return currentWorkingSetItems()
+            return (currentWorkingSetItems(), devTag)
         }
         if let parsed = CordedItemID(providerIdentifier: enumeratedItemIdentifier),
            case let .folder(relativePath) = parsed {
-            return try currentChildren(ofFolder: relativePath)
+            return (try currentChildren(ofFolder: relativePath), devTag)
         }
-        return []
+        return ([], devTag)
+    }
+
+    private func currentDeviceTag() -> String {
+        if SharedConstants.isHostAppActiveMarkerPresent {
+            let snapshot = SharedCatalogStore.load()
+            if snapshot.devices.isEmpty {
+                return Self.shortHash("host:none:unauth=\(snapshot.adbUnauthorized)")
+            }
+            let sig = snapshot.devices
+                .map { "\($0.id):\($0.kind.rawValue):\($0.transport.rawValue)" }
+                .sorted()
+                .joined(separator: ",")
+            return Self.shortHash("host:\(sig)")
+        }
+
+        switch client.detectStatus() {
+        case .authorized(let serial, _):
+            return Self.shortHash("adb:auth:\(serial)")
+        case .unauthorized(let serial):
+            return Self.shortHash("adb:unauth:\(serial)")
+        case .disconnected:
+            return Self.shortHash("adb:none")
+        }
+    }
+
+    private static func shortHash(_ input: String) -> String {
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func extractDeviceTag(fromAnchor anchor: String) -> String? {
+        // Format: v8|<containerHash>|<devTag>|<itemsDigest>|n=<count>
+        let parts = anchor.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count >= 5, parts[0] == "v8" else { return nil }
+        return String(parts[2])
     }
 
     private static func decodePageOffset(_ page: NSFileProviderPage) -> Int {
@@ -139,6 +303,32 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
 
     // MARK: - Unified Resolution (Bridge First -> Direct ADB Fallback)
 
+    /// Determines whether a placeholder status `.txt` file should currently exist at the root.
+    /// Never returns `Connect phone & enable ADB Turbo.txt` when an iPhone is connected or when
+    /// live phone media/folders are active.
+    static func activeStatusNoteKind(using client: FileProviderADBClient = .shared) -> Bool? {
+        if SharedConstants.isHostAppActiveMarkerPresent {
+            let snapshot = SharedCatalogStore.load()
+            if !snapshot.mediaItems.isEmpty {
+                return nil
+            }
+            // Never show Android ADB Turbo placeholder while an iPhone is connected
+            if snapshot.devices.contains(where: { $0.kind == .iPhone }) {
+                return nil
+            }
+            return snapshot.adbUnauthorized
+        }
+
+        switch client.detectStatus() {
+        case .authorized:
+            return nil
+        case .unauthorized:
+            return true
+        case .disconnected:
+            return false
+        }
+    }
+
     private func currentRootItems() -> [FileProviderItem] {
         let snapshot = SharedCatalogStore.load()
 
@@ -147,7 +337,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             client.yieldUSBToHostApp()
             if !snapshot.mediaItems.isEmpty {
                 let topFolders = extractImmediateChildFolders(parentPath: "", from: snapshot.mediaItems)
-                return topFolders.map { folderPath in
+                let items = topFolders.map { folderPath in
                     let stats = Self.folderVersionStats(for: folderPath, in: snapshot.mediaItems)
                     return FileProviderItem(
                         folderRelativePath: folderPath,
@@ -155,6 +345,12 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                         versionTag: stats.versionTag
                     )
                 }
+                Self.recordKnownRootIDs(Set(items.map { $0.itemIdentifier.rawValue }))
+                return items
+            }
+            // If an iPhone is connected (still loading or empty), do NOT show Android ADB Turbo placeholder
+            if snapshot.devices.contains(where: { $0.kind == .iPhone }) {
+                return []
             }
             return [FileProviderItem(statusNoteIsUnauthorized: snapshot.adbUnauthorized)]
         }
@@ -163,10 +359,9 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         switch client.detectStatus() {
         case .authorized(let serial, _):
             let folders = client.listRootFolders(serial: serial)
-            if !folders.isEmpty {
-                return folders.map { FileProviderItem(remoteEntry: $0) }
-            }
-            return [FileProviderItem(statusNoteIsUnauthorized: false)]
+            let items = folders.map { FileProviderItem(remoteEntry: $0) }
+            Self.recordKnownRootIDs(Set(items.map { $0.itemIdentifier.rawValue }))
+            return items
         case .unauthorized:
             return [FileProviderItem(statusNoteIsUnauthorized: true)]
         case .disconnected:
@@ -184,6 +379,9 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         if SharedConstants.isHostAppActiveMarkerPresent {
             client.yieldUSBToHostApp()
             guard !snapshot.mediaItems.isEmpty else {
+                if snapshot.devices.contains(where: { $0.kind == .iPhone }) {
+                    return []
+                }
                 return [FileProviderItem(statusNoteIsUnauthorized: snapshot.adbUnauthorized)]
             }
 
@@ -251,7 +449,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     static func folderVersionStats(
         for folderPath: String,
         in records: [SharedMediaRecord]
-    ) -> (latestDate: Date?, versionTag: String) {
+    ) -> (count: Int, latestDate: Date?, versionTag: String) {
         let norm = CordedItemID.normalize(folderPath)
         let prefix = norm.isEmpty ? "" : norm + "/"
         var count = 0
@@ -270,7 +468,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         }
 
         let ts = Int(latestDate?.timeIntervalSince1970 ?? 0)
-        return (latestDate, "c\(count)-t\(ts)")
+        return (count, latestDate, "c\(count)-t\(ts)")
     }
 
     private func extractAllFolderPaths(from records: [SharedMediaRecord]) -> [String] {
@@ -293,9 +491,10 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
         }
     }
 
-    private func makeAnchor(from items: [FileProviderItem]) -> NSFileProviderSyncAnchor {
+    private func makeAnchor(from items: [FileProviderItem], deviceTag: String) -> NSFileProviderSyncAnchor {
         // Hash the FULL sorted list of (itemIdentifier, itemVersion) pairs via SHA-256 so anchors
-        // stay compact (<100 bytes, well below Apple's 500-byte limit) and never truncate >64 items.
+        // stay compact (~110 bytes, well below Apple's 500-byte limit) and embed the active container
+        // + device signature so device switches cleanly expire stale anchors.
         let sorted = items.sorted { $0.itemIdentifier.rawValue < $1.itemIdentifier.rawValue }
         var hasher = SHA256()
         var ids = Set<String>()
@@ -310,8 +509,9 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             hasher.update(data: item.itemVersion.metadataVersion)
             hasher.update(data: Data([0x0A]))
         }
+        let containerTag = Self.shortHash(enumeratedItemIdentifier.rawValue)
         let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        let anchorString = "v7|\(digestHex)|n=\(sorted.count)"
+        let anchorString = "v8|\(containerTag)|\(deviceTag)|\(digestHex)|n=\(sorted.count)"
         Self.cacheIDs(ids, forAnchor: anchorString)
         return NSFileProviderSyncAnchor(Data(anchorString.utf8))
     }

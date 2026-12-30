@@ -65,7 +65,6 @@ struct ConnectedDevice: Identifiable, Hashable {
     var mtpDevNum: UInt8?
     var isLockedOrPasscodeRequired: Bool = false
     var iCloudPhotosEnabled: Bool = false
-    var iCloudOptimizeStorage: Bool = false
     var storageVolumes: [DeviceStorageVolume] = []
     var rootFolders: [String] = []
 

@@ -37,12 +37,24 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
         switch parsed {
         case .root:
-            progress.completedUnitCount = 1
-            completionHandler(FileProviderItem(root: ()), nil)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let versionTag = FileProviderEnumerator.rootContainerVersionTag(using: self.client)
+                progress.completedUnitCount = 1
+                completionHandler(FileProviderItem(rootVersionTag: versionTag), nil)
+            }
 
         case .statusNote(let isUnauthorized):
-            progress.completedUnitCount = 1
-            completionHandler(FileProviderItem(statusNoteIsUnauthorized: isUnauthorized), nil)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let activeStatus = FileProviderEnumerator.activeStatusNoteKind(using: self.client)
+                progress.completedUnitCount = 1
+                if activeStatus == isUnauthorized {
+                    completionHandler(FileProviderItem(statusNoteIsUnauthorized: isUnauthorized), nil)
+                } else {
+                    completionHandler(nil, NSFileProviderError(.noSuchItem))
+                }
+            }
 
         case .folder(let relativePath):
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -52,14 +64,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     let snapshot = SharedCatalogStore.load()
                     let stats = FileProviderEnumerator.folderVersionStats(for: norm, in: snapshot.mediaItems)
                     progress.completedUnitCount = 1
-                    completionHandler(
-                        FileProviderItem(
-                            folderRelativePath: norm,
-                            modificationDate: stats.latestDate,
-                            versionTag: stats.versionTag
-                        ),
-                        nil
-                    )
+                    if stats.count > 0 {
+                        completionHandler(
+                            FileProviderItem(
+                                folderRelativePath: norm,
+                                modificationDate: stats.latestDate,
+                                versionTag: stats.versionTag
+                            ),
+                            nil
+                        )
+                    } else {
+                        completionHandler(nil, NSFileProviderError(.noSuchItem))
+                    }
                     return
                 }
                 if case let .authorized(serial, _) = self.client.detectStatus() {
@@ -71,7 +87,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     }
                 }
                 progress.completedUnitCount = 1
-                completionHandler(FileProviderItem(folderRelativePath: norm), nil)
+                completionHandler(nil, NSFileProviderError(.noSuchItem))
             }
 
         case .file(let relativePath):

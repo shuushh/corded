@@ -135,6 +135,7 @@ final class TransferCoordinator: ObservableObject {
     private let heartbeatGate = HostHeartbeatGate()
     private var securityScopedDestination: URL?
     private var lastSyncedCatalogFingerprint: String = ""
+    private var lastSignaledFinderFolderIDs: Set<String> = []
     private var thumbnailOrder: [String] = []
     private static let maxCachedThumbnails = 400
     private var inFlightThumbnailIDs: Set<String> = []
@@ -508,8 +509,13 @@ final class TransferCoordinator: ObservableObject {
         bannerNotice = nil
         Task {
             await refreshAndroidDevices(forceReloadMedia: true)
+            let hasApple = await Task.detached(priority: .utility) {
+                mtp_bridge_has_apple_mobile_usb_device()
+            }.value
             if let device = selectedDevice, device.kind == .iPhone {
                 iPhoneManager.refreshDevice(id: device.id)
+            } else {
+                iPhoneManager.resyncConnectedDevices(hasAppleMobileDevice: hasApple)
             }
         }
     }
@@ -618,6 +624,11 @@ final class TransferCoordinator: ObservableObject {
         let combined = iPhoneDevices + androidDevices
         self.devices = combined
 
+        // Prune stale caches from disconnected devices so Finder & lookups never see old device items
+        let activeIDs = Set(combined.map(\.id))
+        mediaCacheByDevice = mediaCacheByDevice.filter { activeIDs.contains($0.key) }
+        storageMetadataByDevice = storageMetadataByDevice.filter { activeIDs.contains($0.key) }
+
         if androidDevices.isEmpty && !adbState.isUnauthorized {
             showADBSetupCard = false
             androidManager.stopADBPolling()
@@ -652,6 +663,10 @@ final class TransferCoordinator: ObservableObject {
             selectedDeviceID = device.id
             selectedItemIDs = []
             clearThumbnailCache()
+            if device.kind != .android {
+                showADBSetupCard = false
+                androidManager.stopADBPolling()
+            }
         }
         Task {
             await loadMedia(for: device, force: false)
@@ -671,6 +686,9 @@ final class TransferCoordinator: ObservableObject {
             mediaCacheByDevice[device.id] = items
             if selectedDeviceID == device.id {
                 mediaItems = items
+                let isLoading = iPhoneManager.isLoadingCatalog(for: device.id)
+                isRefreshingMedia = isLoading
+                scanStatusText = isLoading ? "Reading iPhone USB photo library…" : ""
             }
             syncSharedCatalogToFinder()
             return
@@ -1620,7 +1638,7 @@ final class TransferCoordinator: ObservableObject {
 
         var fpHasher = SHA256()
         for summary in summaries {
-            fpHasher.update(data: Data("\(summary.id):\(summary.itemCount):\(summary.transport.rawValue)\n".utf8))
+            fpHasher.update(data: Data("\(summary.id):\(summary.kind.rawValue):\(summary.itemCount):\(summary.transport.rawValue)\n".utf8))
         }
         fpHasher.update(data: Data("unauth=\(adbState.isUnauthorized)|dest=\(destinationURL.lastPathComponent)\n".utf8))
         for rec in sharedMedia {
@@ -1653,7 +1671,7 @@ final class TransferCoordinator: ObservableObject {
             manager.signalEnumerator(for: .rootContainer) { _ in }
             manager.signalEnumerator(for: .workingSet) { _ in }
             let snapshot = SharedCatalogStore.load()
-            var folderPaths = Set<String>()
+            var currentFolderIDs = Set<String>()
             for rec in snapshot.mediaItems {
                 var folder = rec.folderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                 if folder.hasPrefix("sdcard/") {
@@ -1668,15 +1686,18 @@ final class TransferCoordinator: ObservableObject {
                 var current = ""
                 for part in parts {
                     current = current.isEmpty ? part : "\(current)/\(part)"
-                    folderPaths.insert(current)
+                    let b64 = Data(current.utf8).base64EncodedString()
+                        .replacingOccurrences(of: "+", with: "-")
+                        .replacingOccurrences(of: "/", with: "_")
+                        .replacingOccurrences(of: "=", with: "")
+                    currentFolderIDs.insert("dir:\(b64)")
                 }
             }
-            for path in folderPaths {
-                let b64 = Data(path.utf8).base64EncodedString()
-                    .replacingOccurrences(of: "+", with: "-")
-                    .replacingOccurrences(of: "/", with: "_")
-                    .replacingOccurrences(of: "=", with: "")
-                manager.signalEnumerator(for: NSFileProviderItemIdentifier("dir:\(b64)")) { _ in }
+            // Signal both newly active folders and any removed folders from the previous device
+            let allToSignal = currentFolderIDs.union(lastSignaledFinderFolderIDs)
+            lastSignaledFinderFolderIDs = currentFolderIDs
+            for folderID in allToSignal {
+                manager.signalEnumerator(for: NSFileProviderItemIdentifier(folderID)) { _ in }
             }
         }
     }

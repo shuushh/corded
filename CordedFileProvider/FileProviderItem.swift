@@ -161,7 +161,7 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
     var contentPolicy: NSFileProviderContentPolicy { .downloadLazilyAndEvictOnRemoteUpdate }
 
     /// Root domain container
-    init(root: Void = ()) {
+    init(rootVersionTag: String = "root-v8") {
         self.itemIdentifier = .rootContainer
         self.parentItemIdentifier = .rootContainer
         self.filename = SharedConstants.fileProviderDomainDisplayName
@@ -172,8 +172,8 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         self.capabilities = [.allowsReading, .allowsContentEnumerating]
         self.fileSystemFlags = [.userReadable, .userExecutable]
         self.itemVersion = NSFileProviderItemVersion(
-            contentVersion: Data("root-v7".utf8),
-            metadataVersion: Data("root-v7".utf8)
+            contentVersion: Data(rootVersionTag.utf8),
+            metadataVersion: Data(rootVersionTag.utf8)
         )
         super.init()
     }

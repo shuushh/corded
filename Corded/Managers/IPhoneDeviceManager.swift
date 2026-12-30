@@ -21,13 +21,15 @@ enum IPhoneTransferError: LocalizedError {
 }
 
 final class IPhoneDeviceManager: NSObject {
-    private let browser = ICDeviceBrowser()
+    private var browser: ICDeviceBrowser!
     private var camerasByID: [String: ICCameraDevice] = [:]
     private var cameraFilesByID: [String: [String: ICCameraFile]] = [:]
     private var mediaByDeviceID: [String: [MediaItem]] = [:]
     private var lockedStateByDeviceID: [String: Bool] = [:]
     private var pendingReopenDeviceIDs: Set<String> = []
     private var catalogReadyDeviceIDs: Set<String> = []
+    private var loadingCatalogDeviceIDs: Set<String> = []
+    private var consecutiveNoApplePolls = 0
 
     var onDevicesChanged: (([ConnectedDevice]) -> Void)?
     var onMediaUpdated: ((String, [MediaItem]) -> Void)?
@@ -50,24 +52,89 @@ final class IPhoneDeviceManager: NSObject {
 
     override init() {
         super.init()
-        browser.delegate = self
-        let maskRaw = ICDeviceTypeMask.camera.rawValue | ICDeviceLocationTypeMask.local.rawValue
-        browser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: maskRaw) ?? .camera
+        browser = makeBrowser()
     }
 
-    /// Starts `ICDeviceBrowser` ONLY when an Apple mobile USB device (VID 0x05AC) is connected.
-    /// Keeping `ICDeviceBrowser` stopped when only Android devices are attached prevents macOS's
-    /// `ptpcamerad` daemon from claiming exclusive USB access to Android MTP interfaces.
+    private func makeBrowser() -> ICDeviceBrowser {
+        let b = ICDeviceBrowser()
+        b.delegate = self
+        let maskRaw = ICDeviceTypeMask.camera.rawValue | ICDeviceLocationTypeMask.local.rawValue
+        b.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: maskRaw) ?? .camera
+        return b
+    }
+
+    /// Lazily starts `ICDeviceBrowser` the first time an Apple mobile USB device (VID 0x05AC) is connected.
+    /// Once started, we intentionally keep `ICDeviceBrowser` running across unplug/replug cycles because
+    /// macOS `ImageCaptureCore` does not reliably re-deliver `didAddDevice` when a stopped browser is restarted
+    /// after `ICDeviceHardwareHandler` has already received the device notification.
     func syncUSBPresence(hasAppleMobileDevice: Bool) {
         if hasAppleMobileDevice {
+            consecutiveNoApplePolls = 0
             if !isBrowsing {
                 isBrowsing = true
                 browser.start()
             }
+            adoptAnyMissingBrowserDevices()
         } else {
-            if isBrowsing {
-                stop()
+            consecutiveNoApplePolls += 1
+            // Fallback cleanup if a device vanished without a didRemove callback,
+            // while keeping `browser` running so subsequent replugs are caught immediately.
+            if consecutiveNoApplePolls >= 2 && !camerasByID.isEmpty {
+                clearDisconnectedCamerasWithoutStoppingBrowser()
             }
+        }
+    }
+
+    /// Called when the user clicks Refresh: ensures an attached iPhone is discovered even if
+    /// ImageCaptureCore missed an earlier notification, recreating the browser if needed.
+    func resyncConnectedDevices(hasAppleMobileDevice: Bool) {
+        guard hasAppleMobileDevice else {
+            if !camerasByID.isEmpty {
+                clearDisconnectedCamerasWithoutStoppingBrowser()
+            }
+            return
+        }
+        consecutiveNoApplePolls = 0
+        if !isBrowsing {
+            isBrowsing = true
+            browser.start()
+        }
+        adoptAnyMissingBrowserDevices()
+        if camerasByID.isEmpty {
+            browser.delegate = nil
+            browser.stop()
+            browser = makeBrowser()
+            isBrowsing = true
+            browser.start()
+        }
+    }
+
+    private func clearDisconnectedCamerasWithoutStoppingBrowser() {
+        failPendingDownloads(forDeviceID: nil, error: IPhoneTransferError.deviceNotConnected)
+        for camera in camerasByID.values {
+            camera.requestCloseSession()
+        }
+        camerasByID.removeAll()
+        cameraFilesByID.removeAll()
+        mediaByDeviceID.removeAll()
+        lockedStateByDeviceID.removeAll()
+        pendingReopenDeviceIDs.removeAll()
+        catalogReadyDeviceIDs.removeAll()
+        loadingCatalogDeviceIDs.removeAll()
+        notifyDevicesChanged()
+    }
+
+    private func adoptAnyMissingBrowserDevices() {
+        guard let devices = browser.devices, !devices.isEmpty else { return }
+        var addedAny = false
+        for device in devices {
+            guard let camera = device as? ICCameraDevice else { continue }
+            if registerCamera(camera, notifyImmediately: false) {
+                addedAny = true
+            }
+        }
+        if addedAny {
+            notifyDevicesChanged()
         }
     }
 
@@ -93,7 +160,12 @@ final class IPhoneDeviceManager: NSObject {
         lockedStateByDeviceID.removeAll()
         pendingReopenDeviceIDs.removeAll()
         catalogReadyDeviceIDs.removeAll()
+        loadingCatalogDeviceIDs.removeAll()
         notifyDevicesChanged()
+    }
+
+    func isLoadingCatalog(for deviceID: String) -> Bool {
+        loadingCatalogDeviceIDs.contains(deviceID)
     }
 
     /// Forces a clean session reopen on a connected iPhone so `ptpcamerad` re-enumerates
@@ -101,6 +173,7 @@ final class IPhoneDeviceManager: NSObject {
     func refreshDevice(id deviceID: String) {
         guard let camera = camerasByID[deviceID] else { return }
         catalogReadyDeviceIDs.remove(deviceID)
+        loadingCatalogDeviceIDs.insert(deviceID)
         onCatalogLoadingChanged?(deviceID, true)
         if camera.hasOpenSession {
             pendingReopenDeviceIDs.insert(deviceID)
@@ -112,8 +185,7 @@ final class IPhoneDeviceManager: NSObject {
 
     func currentDevices() -> [ConnectedDevice] {
         camerasByID.map { id, camera in
-            let optimizeState = camera.iCloudPhotosOptimizeStorageState
-            return ConnectedDevice(
+            ConnectedDevice(
                 id: id,
                 name: camera.name ?? "iPhone",
                 model: camera.productKind ?? "iPhone",
@@ -121,8 +193,7 @@ final class IPhoneDeviceManager: NSObject {
                 kind: .iPhone,
                 transport: .imageCapture,
                 isLockedOrPasscodeRequired: lockedStateByDeviceID[id] ?? camera.isAccessRestrictedAppleDevice,
-                iCloudPhotosEnabled: camera.iCloudPhotosEnabled,
-                iCloudOptimizeStorage: optimizeState == 1
+                iCloudPhotosEnabled: camera.iCloudPhotosEnabled
             )
         }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
@@ -338,6 +409,8 @@ final class IPhoneDeviceManager: NSObject {
         var existingList = mediaByDeviceID[devID] ?? []
         var existingIDs = Set(existingList.map(\.id))
 
+        var addedAny = false
+
         for item in items {
             guard let file = item as? ICCameraFile else { continue }
             let rawName = file.name ?? "IMG_\(file.hash).JPG"
@@ -362,12 +435,62 @@ final class IPhoneDeviceManager: NSObject {
             fileMap[itemID] = file
             existingList.append(mediaItem)
             existingIDs.insert(itemID)
+            addedAny = true
         }
 
-        existingList.sort { $0.creationDate > $1.creationDate }
-        cameraFilesByID[devID] = fileMap
-        mediaByDeviceID[devID] = existingList
-        onMediaUpdated?(devID, existingList)
+        if addedAny || mediaByDeviceID[devID] == nil {
+            if addedAny {
+                existingList.sort { $0.creationDate > $1.creationDate }
+            }
+            cameraFilesByID[devID] = fileMap
+            mediaByDeviceID[devID] = existingList
+            onMediaUpdated?(devID, existingList)
+        }
+    }
+
+    private func isAppleMobileCamera(_ camera: ICCameraDevice) -> Bool {
+        let productKind = (camera.productKind ?? "").lowercased()
+        let name = (camera.name ?? "").lowercased()
+        return camera.usbVendorID == 0x05AC ||
+            productKind.contains("iphone") ||
+            productKind.contains("ipad") ||
+            name.contains("iphone") ||
+            name.contains("ipad")
+    }
+
+    @discardableResult
+    private func registerCamera(_ camera: ICCameraDevice, notifyImmediately: Bool) -> Bool {
+        guard isAppleMobileCamera(camera) else { return false }
+
+        let devID = deviceIdentifier(for: camera)
+        if camerasByID[devID] === camera {
+            return false
+        }
+
+        camera.delegate = self
+        camerasByID[devID] = camera
+        lockedStateByDeviceID[devID] = camera.isAccessRestrictedAppleDevice
+        catalogReadyDeviceIDs.remove(devID)
+
+        if camera.hasOpenSession {
+            if let files = camera.mediaFiles, !files.isEmpty {
+                ingestCameraItems(files, for: camera)
+                loadingCatalogDeviceIDs.remove(devID)
+                onCatalogLoadingChanged?(devID, false)
+            } else {
+                loadingCatalogDeviceIDs.insert(devID)
+                onCatalogLoadingChanged?(devID, true)
+            }
+        } else {
+            loadingCatalogDeviceIDs.insert(devID)
+            onCatalogLoadingChanged?(devID, true)
+            camera.requestOpenSession()
+        }
+
+        if notifyImmediately {
+            notifyDevicesChanged()
+        }
+        return true
     }
 
     private func classifyICFile(_ file: ICCameraFile, filename: String) -> SharedMediaKind? {
@@ -386,28 +509,7 @@ final class IPhoneDeviceManager: NSObject {
 extension IPhoneDeviceManager: ICDeviceBrowserDelegate {
     func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
         guard let camera = device as? ICCameraDevice else { return }
-
-        // Only handle Apple USB devices here (Android devices are managed by AndroidDeviceManager)
-        let productKind = (camera.productKind ?? "").lowercased()
-        let name = (camera.name ?? "").lowercased()
-        let isAppleDevice = camera.usbVendorID == 0x05AC ||
-            productKind.contains("iphone") ||
-            productKind.contains("ipad") ||
-            name.contains("iphone") ||
-            name.contains("ipad")
-        guard isAppleDevice else { return }
-
-        let devID = deviceIdentifier(for: camera)
-        camera.delegate = self
-        camerasByID[devID] = camera
-        lockedStateByDeviceID[devID] = camera.isAccessRestrictedAppleDevice
-        catalogReadyDeviceIDs.remove(devID)
-        onCatalogLoadingChanged?(devID, true)
-        camera.requestOpenSession()
-
-        if !moreComing {
-            notifyDevicesChanged()
-        }
+        registerCamera(camera, notifyImmediately: !moreComing)
     }
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
@@ -418,6 +520,7 @@ extension IPhoneDeviceManager: ICDeviceBrowserDelegate {
         lockedStateByDeviceID.removeValue(forKey: devID)
         pendingReopenDeviceIDs.remove(devID)
         catalogReadyDeviceIDs.remove(devID)
+        loadingCatalogDeviceIDs.remove(devID)
         onCatalogLoadingChanged?(devID, false)
         failPendingDownloads(forDeviceID: devID, error: IPhoneTransferError.deviceNotConnected)
         if !moreGoing {
@@ -435,6 +538,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
         lockedStateByDeviceID.removeValue(forKey: devID)
         pendingReopenDeviceIDs.remove(devID)
         catalogReadyDeviceIDs.remove(devID)
+        loadingCatalogDeviceIDs.remove(devID)
         onCatalogLoadingChanged?(devID, false)
         failPendingDownloads(forDeviceID: devID, error: IPhoneTransferError.deviceNotConnected)
         notifyDevicesChanged()
@@ -445,6 +549,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
         let devID = deviceIdentifier(for: camera)
         lockedStateByDeviceID[devID] = camera.isAccessRestrictedAppleDevice
         if let error {
+            loadingCatalogDeviceIDs.remove(devID)
             onCatalogLoadingChanged?(devID, false)
             onSessionError?("Could not open iPhone USB session: \(error.localizedDescription)")
         } else if let files = camera.mediaFiles, !files.isEmpty {
@@ -462,6 +567,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
         if pendingReopenDeviceIDs.remove(devID) != nil, let camera = camerasByID[devID] {
             camera.requestOpenSession()
         } else {
+            loadingCatalogDeviceIDs.remove(devID)
             onCatalogLoadingChanged?(devID, false)
         }
         notifyDevicesChanged()
@@ -481,6 +587,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
         let devID = deviceIdentifier(for: device)
         lockedStateByDeviceID[devID] = device.isAccessRestrictedAppleDevice
         catalogReadyDeviceIDs.insert(devID)
+        loadingCatalogDeviceIDs.remove(devID)
         if let files = device.mediaFiles {
             ingestCameraItems(files, for: device)
         }

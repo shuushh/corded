@@ -358,10 +358,10 @@ struct ContentView: View {
                 .controlSize(.small)
                 .padding(.top, 4)
             } else if let dev = coordinator.selectedDevice, dev.kind == .iPhone {
-                if dev.iCloudPhotosEnabled && dev.iCloudOptimizeStorage {
+                if dev.iCloudPhotosEnabled {
                     Text("No Local USB Photos Available on iPhone")
                         .font(.system(size: 16, weight: .semibold))
-                    Text("This iPhone has iCloud Photos with \"Optimize iPhone Storage\" enabled (or hasn't been Trusted in Finder yet). iOS only exposes locally stored originals over USB — make sure you tapped \"Trust\" on your iPhone, or switch iCloud Photos to \"Download and Keep Originals\".")
+                    Text("Make sure your iPhone is unlocked and you tapped \"Trust This Computer\" (check Finder if no prompt appeared). If iCloud Photos \"Optimize iPhone Storage\" is enabled, iOS only exposes locally stored originals over USB.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

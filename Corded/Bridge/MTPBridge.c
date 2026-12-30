@@ -14,6 +14,7 @@ static pthread_once_t g_mtp_init_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_mtp_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_usb_check_mutex = PTHREAD_MUTEX_INITIALIZER;
 static libusb_context *g_usb_check_ctx = NULL;
+static libusb_context *g_mtp_usb_ctx = NULL;
 static atomic_bool g_mtp_abort_requested = false;
 
 static LIBMTP_mtpdevice_t *g_active_device = NULL;
@@ -165,6 +166,131 @@ static int folder_scan_priority(const char *name) {
     return 99;
 }
 
+static bool usb_device_has_mtp_or_vendor_interface(libusb_device *dev) {
+    struct libusb_config_descriptor *cfg = NULL;
+    if (libusb_get_active_config_descriptor(dev, &cfg) != 0 || cfg == NULL) {
+        if (libusb_get_config_descriptor(dev, 0, &cfg) != 0 || cfg == NULL) {
+            return false;
+        }
+    }
+
+    bool has_candidate = false;
+    for (uint8_t i = 0; i < cfg->bNumInterfaces && !has_candidate; i++) {
+        const struct libusb_interface *intf = &cfg->interface[i];
+        for (int a = 0; a < intf->num_altsetting; a++) {
+            uint8_t cls = intf->altsetting[a].bInterfaceClass;
+            // 0x06 = Still Image (PTP/MTP), 0xFF = Vendor Specific (Android MTP/ADB)
+            if (cls == LIBUSB_CLASS_IMAGE || cls == LIBUSB_CLASS_VENDOR_SPEC) {
+                has_candidate = true;
+                break;
+            }
+        }
+    }
+
+    libusb_free_config_descriptor(cfg);
+    return has_candidate;
+}
+
+/// Apple-safe MTP detector that NEVER calls `LIBMTP_Detect_Raw_Devices()`, because upstream
+/// `libmtp`'s global probe opens unknown USB devices (including Apple iPhones, VID 0x05AC)
+/// and sends MS OS control transfers that stall macOS `ptpcamerad`.
+static int detect_non_apple_raw_devices_locked(LIBMTP_raw_device_t **out_raw, int *out_count) {
+    *out_raw = NULL;
+    *out_count = 0;
+
+    if (g_mtp_usb_ctx == NULL) {
+        if (libusb_init(&g_mtp_usb_ctx) != 0 || g_mtp_usb_ctx == NULL) {
+            g_mtp_usb_ctx = NULL;
+            return -1;
+        }
+    }
+
+    libusb_device **list = NULL;
+    ssize_t cnt = libusb_get_device_list(g_mtp_usb_ctx, &list);
+    if (cnt < 0 || list == NULL) {
+        if (list != NULL) {
+            libusb_free_device_list(list, 1);
+        }
+        return -1;
+    }
+
+    LIBMTP_device_entry_t *supported = NULL;
+    int num_supported = 0;
+    (void)LIBMTP_Get_Supported_Devices_List(&supported, &num_supported);
+
+    LIBMTP_raw_device_t *found = NULL;
+    int found_count = 0;
+    int found_cap = 0;
+
+    for (ssize_t i = 0; i < cnt; i++) {
+        struct libusb_device_descriptor desc;
+        if (libusb_get_device_descriptor(list[i], &desc) != 0) {
+            continue;
+        }
+
+        // NEVER probe Apple USB devices (0x05AC) or USB hubs
+        if (desc.idVendor == 0x05AC || desc.bDeviceClass == LIBUSB_CLASS_HUB) {
+            continue;
+        }
+
+        // Skip devices whose cached USB descriptors don't advertise PTP/MTP (0x06) or Vendor (0xFF)
+        if (!usb_device_has_mtp_or_vendor_interface(list[i])) {
+            continue;
+        }
+
+        uint32_t bus = (uint32_t)libusb_get_bus_number(list[i]);
+        uint8_t devnum = libusb_get_device_address(list[i]);
+
+        const LIBMTP_device_entry_t *known = NULL;
+        if (supported != NULL && num_supported > 0) {
+            for (int j = 0; j < num_supported; j++) {
+                if (supported[j].vendor_id == desc.idVendor &&
+                    supported[j].product_id == desc.idProduct) {
+                    known = &supported[j];
+                    break;
+                }
+            }
+        }
+
+        bool is_active = (g_active_device != NULL && g_active_bus == bus && g_active_devnum == devnum);
+        bool is_mtp = is_active || (known != NULL);
+        if (!is_mtp) {
+            // Probe ONLY this specific non-Apple candidate (bus, devnum)
+            is_mtp = (LIBMTP_Check_Specific_Device((int)bus, (int)devnum) != 0);
+        }
+
+        if (!is_mtp) {
+            continue;
+        }
+
+        if (found_count >= found_cap) {
+            int new_cap = found_cap == 0 ? 4 : found_cap * 2;
+            LIBMTP_raw_device_t *grown = (LIBMTP_raw_device_t *)realloc(found, (size_t)new_cap * sizeof(LIBMTP_raw_device_t));
+            if (grown == NULL) {
+                continue;
+            }
+            found = grown;
+            found_cap = new_cap;
+        }
+
+        LIBMTP_raw_device_t *entry = &found[found_count++];
+        memset(entry, 0, sizeof(*entry));
+        entry->device_entry.vendor = known ? known->vendor : NULL;
+        entry->device_entry.vendor_id = desc.idVendor;
+        entry->device_entry.product = known ? known->product : NULL;
+        entry->device_entry.product_id = desc.idProduct;
+        entry->device_entry.device_flags = known ? known->device_flags : 0U;
+        entry->bus_location = bus;
+        entry->devnum = devnum;
+    }
+
+    libusb_free_device_list(list, 1);
+
+    *out_raw = found;
+    *out_count = found_count;
+    return 0;
+}
+
 static LIBMTP_mtpdevice_t *open_device_locked(uint32_t bus_location, uint8_t devnum) {
     if (g_active_device != NULL && g_active_bus == bus_location && g_active_devnum == devnum) {
         return g_active_device;
@@ -174,11 +300,8 @@ static LIBMTP_mtpdevice_t *open_device_locked(uint32_t bus_location, uint8_t dev
 
     LIBMTP_raw_device_t *raw_devices = NULL;
     int num_raw = 0;
-    LIBMTP_error_number_t err = LIBMTP_Detect_Raw_Devices(&raw_devices, &num_raw);
-    if (err != LIBMTP_ERROR_NONE || raw_devices == NULL || num_raw <= 0) {
-        if (raw_devices != NULL) {
-            LIBMTP_FreeMemory(raw_devices);
-        }
+    if (detect_non_apple_raw_devices_locked(&raw_devices, &num_raw) != 0 || raw_devices == NULL || num_raw <= 0) {
+        free(raw_devices);
         return NULL;
     }
 
@@ -190,7 +313,7 @@ static LIBMTP_mtpdevice_t *open_device_locked(uint32_t bus_location, uint8_t dev
         }
     }
 
-    LIBMTP_FreeMemory(raw_devices);
+    free(raw_devices);
 
     if (opened != NULL) {
         LIBMTP_Get_Storage(opened, LIBMTP_STORAGE_SORTBY_NOTSORTED);
@@ -212,27 +335,25 @@ int mtp_bridge_detect_devices(MTPDeviceInfoC **out_devices, int *out_count) {
 
     LIBMTP_raw_device_t *raw_devices = NULL;
     int num_raw = 0;
-    LIBMTP_error_number_t err = LIBMTP_Detect_Raw_Devices(&raw_devices, &num_raw);
+    int rc = detect_non_apple_raw_devices_locked(&raw_devices, &num_raw);
 
-    if (err == LIBMTP_ERROR_NO_DEVICE_ATTACHED || raw_devices == NULL || num_raw <= 0) {
-        if (raw_devices != NULL) {
-            LIBMTP_FreeMemory(raw_devices);
-        }
+    if (rc != 0) {
+        free(raw_devices);
+        pthread_mutex_unlock(&g_mtp_mutex);
+        return -1;
+    }
+
+    if (raw_devices == NULL || num_raw <= 0) {
+        free(raw_devices);
         // Close stale session if device was unplugged
         close_session_locked();
         pthread_mutex_unlock(&g_mtp_mutex);
         return 0;
     }
 
-    if (err != LIBMTP_ERROR_NONE) {
-        LIBMTP_FreeMemory(raw_devices);
-        pthread_mutex_unlock(&g_mtp_mutex);
-        return -1;
-    }
-
     MTPDeviceInfoC *result = (MTPDeviceInfoC *)calloc((size_t)num_raw, sizeof(MTPDeviceInfoC));
     if (result == NULL) {
-        LIBMTP_FreeMemory(raw_devices);
+        free(raw_devices);
         pthread_mutex_unlock(&g_mtp_mutex);
         return -1;
     }
@@ -291,7 +412,7 @@ int mtp_bridge_detect_devices(MTPDeviceInfoC **out_devices, int *out_count) {
         valid_count++;
     }
 
-    LIBMTP_FreeMemory(raw_devices);
+    free(raw_devices);
     pthread_mutex_unlock(&g_mtp_mutex);
 
     if (valid_count == 0) {
