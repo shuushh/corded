@@ -348,6 +348,7 @@ final class FileProviderADBClient {
 
                 // Atomic rename from `.part` to final temporary file handed to FileProvider
                 try FileManager.default.moveItem(at: partURL, to: finalURL)
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: finalURL.path)
                 progress.completedUnitCount = progress.totalUnitCount
                 completion(.success(finalURL))
             } catch {

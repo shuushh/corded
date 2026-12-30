@@ -148,6 +148,19 @@ struct SettingsPopoverView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    Divider()
+
+                    Toggle(isOn: $coordinator.standaloneIPhoneFinderEnabled) {
+                        Text("Browse iPhone in Finder when Corded is closed")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .toggleStyle(.checkbox)
+
+                    Text("Optional standalone mode: shows up to the newest \(SharedConstants.FinderCachePolicy.maxStandaloneIPhoneItems.formatted()) iPhone items in Finder after quitting Corded, and automatically frees RAM after \(Int(SharedConstants.FinderCachePolicy.standaloneIPhoneIdleSeconds))s idle or under memory pressure.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
                     HStack(spacing: 8) {
                         Button {
                             coordinator.clearFinderCache()

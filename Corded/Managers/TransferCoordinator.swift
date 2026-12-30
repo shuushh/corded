@@ -47,6 +47,13 @@ final class TransferCoordinator: ObservableObject {
     @Published var groupingMode: MediaGroupingMode = .yearAndMonth {
         didSet { recomputeFilteredAndGroupedMedia() }
     }
+    @Published var subdivideByDay: Bool = UserDefaults.standard.bool(forKey: MediaGroupingMode.subdivideByDayStorageKey) {
+        didSet {
+            guard oldValue != subdivideByDay else { return }
+            UserDefaults.standard.set(subdivideByDay, forKey: MediaGroupingMode.subdivideByDayStorageKey)
+            recomputeFilteredAndGroupedMedia()
+        }
+    }
     @Published var layoutMode: ViewLayoutMode = .grid
     @Published var searchText: String = "" {
         didSet { recomputeFilteredAndGroupedMedia() }
@@ -78,6 +85,15 @@ final class TransferCoordinator: ObservableObject {
     @Published var finderCachedBytes: Int64 = 0
     @Published var isClearingFinderCache: Bool = false
     @Published var finderCacheActionMessage: String?
+    @Published var standaloneIPhoneFinderEnabled: Bool = false {
+        didSet {
+            guard oldValue != standaloneIPhoneFinderEnabled else { return }
+            FinderSettingsStore.save(
+                FinderExtensionSettings(standaloneIPhoneFinderEnabled: standaloneIPhoneFinderEnabled)
+            )
+            signalFinderDomainRefresh()
+        }
+    }
 
     private let iPhoneManager = IPhoneDeviceManager()
     private let androidManager = AndroidDeviceManager()
@@ -146,6 +162,7 @@ final class TransferCoordinator: ObservableObject {
 
     init() {
         self.destinationURL = SharedConstants.defaultDestinationURL
+        self.standaloneIPhoneFinderEnabled = FinderSettingsStore.load().standaloneIPhoneFinderEnabled
 
         restoreSavedDestinationBookmark()
         // Never leave destination pointing inside the hidden Library/Containers sandbox path
@@ -209,11 +226,30 @@ final class TransferCoordinator: ObservableObject {
             }
             let sortedMonths = byMonth.keys.sorted { ascending ? ($0 < $1) : ($0 > $1) }
             let monthSections = sortedMonths.map { monthDate in
-                TimelineSection(
+                let monthItems = byMonth[monthDate] ?? []
+                let daySections: [TimelineDaySection]
+                if groupingMode == .yearAndMonth && subdivideByDay {
+                    let byDay = Dictionary(grouping: monthItems) { item in
+                        calendar.startOfDay(for: item.creationDate)
+                    }
+                    let sortedDays = byDay.keys.sorted { ascending ? ($0 < $1) : ($0 > $1) }
+                    daySections = sortedDays.map { dayDate in
+                        TimelineDaySection(
+                            id: "\(year)-\(monthDate.timeIntervalSince1970)-\(dayDate.timeIntervalSince1970)",
+                            date: dayDate,
+                            title: Self.formattedDayTitle(for: dayDate, calendar: calendar),
+                            items: byDay[dayDate] ?? []
+                        )
+                    }
+                } else {
+                    daySections = []
+                }
+                return TimelineSection(
                     id: "\(year)-\(monthDate.timeIntervalSince1970)",
                     date: monthDate,
                     title: Self.monthYearFormatter.string(from: monthDate),
-                    items: byMonth[monthDate] ?? []
+                    items: monthItems,
+                    days: daySections
                 )
             }
             return YearTimelineGroup(
@@ -287,6 +323,22 @@ final class TransferCoordinator: ObservableObject {
         return df
     }()
 
+    private static let dayMonthFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.setLocalizedDateFormatFromTemplate("MMM d")
+        return df
+    }()
+
+    private static func formattedDayTitle(for dayDate: Date, calendar: Calendar) -> String {
+        if calendar.isDateInToday(dayDate) {
+            return "Today"
+        }
+        if calendar.isDateInYesterday(dayDate) {
+            return "Yesterday"
+        }
+        return dayMonthFormatter.string(from: dayDate)
+    }
+
     func toggleSelection(for items: [MediaItem]) {
         let ids = Set(items.map(\.id))
         if ids.isSubset(of: selectedItemIDs) {
@@ -299,6 +351,14 @@ final class TransferCoordinator: ObservableObject {
     func areAllSelected(_ items: [MediaItem]) -> Bool {
         let ids = Set(items.map(\.id))
         return !ids.isEmpty && ids.isSubset(of: selectedItemIDs)
+    }
+
+    func toggleSelection(for daySection: TimelineDaySection) {
+        toggleSelection(for: daySection.items)
+    }
+
+    func isDayFullySelected(_ daySection: TimelineDaySection) -> Bool {
+        areAllSelected(daySection.items)
     }
 
     func toggleSelection(for section: TimelineSection) {

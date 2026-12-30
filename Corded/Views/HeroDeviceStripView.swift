@@ -9,6 +9,7 @@ struct HeroDeviceStripView: View {
     @Environment(\.colorScheme) private var scheme
     @FocusState private var searchFocused: Bool
     @State private var showSupportPopover = false
+    @AppStorage(MediaGroupingMode.subdivideByDayStorageKey) private var subdivideByDay: Bool = false
 
     var body: some View {
         let innerWidth = max(320, availableWidth - 40)
@@ -35,6 +36,16 @@ struct HeroDeviceStripView: View {
                 Rectangle()
                     .fill(PDTheme.hairline(scheme))
                     .frame(height: 0.75)
+            }
+        }
+        .onAppear {
+            if coordinator.subdivideByDay != subdivideByDay {
+                coordinator.subdivideByDay = subdivideByDay
+            }
+        }
+        .onChange(of: subdivideByDay) { _, newValue in
+            withAnimation(.snappy(duration: 0.2)) {
+                coordinator.subdivideByDay = newValue
             }
         }
     }
@@ -359,26 +370,46 @@ struct HeroDeviceStripView: View {
         }
     }
 
-    private var groupingDropdown: some View {
-        let isGrouped = coordinator.groupingMode != .none
-        return Menu {
-            ForEach(MediaGroupingMode.allCases) { mode in
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        coordinator.groupingMode = mode
-                    }
-                } label: {
-                    HStack {
-                        Text(mode.rawValue)
-                        if coordinator.groupingMode == mode {
-                            Image(systemName: "checkmark")
-                        }
-                    }
+    private var groupingModeBinding: Binding<MediaGroupingMode> {
+        Binding(
+            get: { coordinator.groupingMode },
+            set: { newMode in
+                withAnimation(.snappy(duration: 0.2)) {
+                    coordinator.groupingMode = newMode
                 }
             }
+        )
+    }
+
+    private var subdivideByDayMenuBinding: Binding<Bool> {
+        Binding(
+            get: { coordinator.groupingMode == .yearAndMonth && subdivideByDay },
+            set: { newValue in
+                subdivideByDay = newValue
+            }
+        )
+    }
+
+    private var groupingDropdown: some View {
+        let isGrouped = coordinator.groupingMode != .none
+        let isDaySubdivisionActive = coordinator.groupingMode == .yearAndMonth && subdivideByDay
+
+        return Menu {
+            Picker("Group By", selection: groupingModeBinding) {
+                ForEach(MediaGroupingMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+
+            Divider()
+
+            Toggle("Subdivide by Day", isOn: subdivideByDayMenuBinding)
+                .disabled(coordinator.groupingMode != .yearAndMonth)
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "calendar")
+                Image(systemName: isDaySubdivisionActive ? "calendar.day.timeline.left" : "calendar")
                     .font(.system(size: 11, weight: .semibold))
                 Text(coordinator.groupingMode.shortLabel)
                     .font(.system(size: 11.5, weight: isGrouped ? .semibold : .medium))
@@ -403,7 +434,11 @@ struct HeroDeviceStripView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("Group files by Year & Month, Year Only, or Flat View")
+        .help(
+            isDaySubdivisionActive
+                ? "Grouped by Year & Month, subdivided by Day"
+                : "Group files by Year & Month, Year, or None"
+        )
     }
 
     // MARK: - Search & Right Utility Cluster

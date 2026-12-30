@@ -225,6 +225,15 @@ enum SharedConstants {
         static let autoEvictDelaySeconds: TimeInterval = 30.0
         static let maxSoftCachedItems: Int = 6
         static let maxSoftCachedBytes: Int64 = 200 * 1024 * 1024
+
+        /// Memory-safe limits for optional standalone iPhone Finder browsing when Corded.app is closed.
+        /// Caps the in-extension catalog at the newest 25,000 items and auto-frees RAM after 45s idle.
+        static let maxStandaloneIPhoneItems: Int = 25_000
+        static let standaloneIPhoneIdleSeconds: TimeInterval = 45.0
+    }
+
+    static var finderSettingsURL: URL? {
+        sharedContainerURL?.appendingPathComponent("finder_settings.json", isDirectory: false)
     }
 
     static var finderGuardNoticeURL: URL? {

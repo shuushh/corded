@@ -36,7 +36,7 @@ struct MediaItem: Identifiable, Hashable {
     }
 }
 
-struct TimelineSection: Identifiable {
+struct TimelineDaySection: Identifiable {
     let id: String
     let date: Date
     let title: String
@@ -49,6 +49,27 @@ struct TimelineSection: Identifiable {
         self.date = date
         self.title = title
         self.items = items
+        let sum = items.reduce(Int64(0)) { $0 + $1.fileSize }
+        self.totalBytes = sum
+        self.formattedTotalSize = ByteCountFormatter.string(fromByteCount: sum, countStyle: .file)
+    }
+}
+
+struct TimelineSection: Identifiable {
+    let id: String
+    let date: Date
+    let title: String
+    let items: [MediaItem]
+    let days: [TimelineDaySection]
+    let totalBytes: Int64
+    let formattedTotalSize: String
+
+    init(id: String, date: Date, title: String, items: [MediaItem], days: [TimelineDaySection] = []) {
+        self.id = id
+        self.date = date
+        self.title = title
+        self.items = items
+        self.days = days
         let sum = items.reduce(Int64(0)) { $0 + $1.fileSize }
         self.totalBytes = sum
         self.formattedTotalSize = ByteCountFormatter.string(fromByteCount: sum, countStyle: .file)
@@ -77,9 +98,11 @@ struct YearTimelineGroup: Identifiable {
 }
 
 enum MediaGroupingMode: String, CaseIterable, Identifiable {
+    case none = "None"
+    case yearOnly = "Year"
     case yearAndMonth = "Year & Month"
-    case yearOnly = "Year Only"
-    case none = "None (Flat)"
+
+    static let subdivideByDayStorageKey = "mediaGroupingSubdivideByDay"
 
     var id: String { rawValue }
 

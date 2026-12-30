@@ -77,7 +77,59 @@ struct FinderPullResponse: Codable {
     let errorMessage: String?
 }
 
+struct FinderExtensionSettings: Codable, Equatable {
+    /// When enabled, `CordedFileProvider` uses a memory-bounded standalone `ImageCaptureCore`
+    /// client to browse and copy iPhone media in Finder even when `Corded.app` is quit (`Cmd+Q`).
+    var standaloneIPhoneFinderEnabled: Bool = false
+}
+
+enum FinderSettingsStore {
+    private static let lock = NSLock()
+    private static var cachedModDate: Date?
+    private static var cachedValue: FinderExtensionSettings = FinderExtensionSettings()
+
+    static func load() -> FinderExtensionSettings {
+        guard let url = SharedConstants.finderSettingsURL else {
+            return FinderExtensionSettings()
+        }
+        let modDate = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        if let modDate,
+           let hit = lock.withLock({ cachedModDate == modDate ? cachedValue : nil }) {
+            return hit
+        }
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(FinderExtensionSettings.self, from: data) else {
+            return FinderExtensionSettings()
+        }
+        if let modDate {
+            lock.withLock {
+                cachedModDate = modDate
+                cachedValue = decoded
+            }
+        }
+        return decoded
+    }
+
+    static func save(_ settings: FinderExtensionSettings) {
+        guard let url = SharedConstants.finderSettingsURL else { return }
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(settings) else { return }
+        try? data.write(to: url, options: .atomic)
+        let modDate = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        lock.withLock {
+            cachedModDate = modDate
+            cachedValue = settings
+        }
+    }
+}
+
 enum SharedCatalogStore {
+    private static let cacheLock = NSLock()
+    private static var cachedModDate: Date?
+    private static var cachedFileSize: Int64?
+    private static var cachedSnapshot: SharedCatalogSnapshot?
+
     static func save(_ snapshot: SharedCatalogSnapshot) {
         guard let url = SharedConstants.catalogFileURL else { return }
         let dir = url.deletingLastPathComponent()
@@ -95,18 +147,55 @@ enum SharedCatalogStore {
             } else {
                 try FileManager.default.moveItem(at: tempURL, to: url)
             }
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let modDate = attrs[.modificationDate] as? Date,
+               let size = (attrs[.size] as? NSNumber)?.int64Value {
+                cacheLock.withLock {
+                    cachedModDate = modDate
+                    cachedFileSize = size
+                    cachedSnapshot = snapshot
+                }
+            }
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
         }
     }
 
     static func load() -> SharedCatalogSnapshot {
-        guard let url = SharedConstants.catalogFileURL,
-              let data = try? Data(contentsOf: url) else {
+        guard let url = SharedConstants.catalogFileURL else {
+            return .empty
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let modDate = attrs?[.modificationDate] as? Date
+        let size = (attrs?[.size] as? NSNumber)?.int64Value
+
+        if let modDate, let size {
+            if let hit = cacheLock.withLock({ () -> SharedCatalogSnapshot? in
+                guard cachedModDate == modDate, cachedFileSize == size else { return nil }
+                return cachedSnapshot
+            }) {
+                return hit
+            }
+        }
+
+        guard let data = try? Data(contentsOf: url) else {
+            cacheLock.withLock {
+                cachedModDate = nil
+                cachedFileSize = nil
+                cachedSnapshot = nil
+            }
             return .empty
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode(SharedCatalogSnapshot.self, from: data)) ?? .empty
+        let decoded = (try? decoder.decode(SharedCatalogSnapshot.self, from: data)) ?? .empty
+        if let modDate, let size {
+            cacheLock.withLock {
+                cachedModDate = modDate
+                cachedFileSize = size
+                cachedSnapshot = decoded
+            }
+        }
+        return decoded
     }
 }

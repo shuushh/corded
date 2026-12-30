@@ -152,6 +152,8 @@ targets:
     dependencies:
       - sdk: FileProvider.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: ImageCaptureCore.framework
+      - sdk: IOKit.framework
     settings:
       base:
         PRODUCT_NAME: CordedFileProvider

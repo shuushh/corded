@@ -5,6 +5,7 @@ import Foundation
 final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
     private let enumeratedItemIdentifier: NSFileProviderItemIdentifier
     private let client = FileProviderADBClient.shared
+    private let iphoneClient = FileProviderIPhoneClient.shared
 
     /// Bounded in-memory cache mapping compact SHA-256 sync anchors to their full item ID sets
     /// so `enumerateChanges` computes exact deletions even for folders with thousands of files.
@@ -22,8 +23,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             "Alarms", "Notifications", "Ringtones", "Media"
         ]
         var ids = Set(commonFolders.map { CordedItemID.folder(relativePath: $0).providerIdentifier.rawValue })
-        ids.insert(CordedItemID.disconnectedRawID)
-        ids.insert(CordedItemID.unauthorizedRawID)
+        ids.formUnion(CordedItemID.allStatusNoteRawIDs)
         return ids
     }()
 
@@ -204,11 +204,8 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             }
 
             var deleted = prevIDs.subtracting(currIDs).map { NSFileProviderItemIdentifier($0) }
-            if !currIDs.contains(CordedItemID.disconnectedRawID) {
-                deleted.append(CordedItemID.statusNote(isUnauthorized: false).providerIdentifier)
-            }
-            if !currIDs.contains(CordedItemID.unauthorizedRawID) {
-                deleted.append(CordedItemID.statusNote(isUnauthorized: true).providerIdentifier)
+            for noteRawID in CordedItemID.allStatusNoteRawIDs where !currIDs.contains(noteRawID) {
+                deleted.append(NSFileProviderItemIdentifier(noteRawID))
             }
 
             let uniqueDeleted = Array(Set(deleted))
@@ -268,14 +265,27 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             return Self.shortHash("host:\(sig)")
         }
 
+        let adbTag: String
         switch client.detectStatus() {
         case .authorized(let serial, _):
-            return Self.shortHash("adb:auth:\(serial)")
+            adbTag = "adb:auth:\(serial)"
         case .unauthorized(let serial):
-            return Self.shortHash("adb:unauth:\(serial)")
+            adbTag = "adb:unauth:\(serial)"
         case .disconnected:
-            return Self.shortHash("adb:none")
+            adbTag = "adb:none"
         }
+
+        let standaloneIPhone = FinderSettingsStore.load().standaloneIPhoneFinderEnabled
+        let hasApple = iphoneClient.hasAppleMobileUSBDevice()
+        let iphoneTag: String
+        if !hasApple {
+            iphoneTag = "ic:none"
+        } else if standaloneIPhone {
+            iphoneTag = "ic:on:\(iphoneClient.currentDeviceSignature())"
+        } else {
+            iphoneTag = "ic:off:present"
+        }
+        return Self.shortHash("\(adbTag)|\(iphoneTag)")
     }
 
     private static func shortHash(_ input: String) -> String {
@@ -303,38 +313,30 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
 
     // MARK: - Unified Resolution (Bridge First -> Direct ADB Fallback)
 
-    /// Determines whether a placeholder status `.txt` file should currently exist at the root.
-    /// Never returns `Connect phone & enable ADB Turbo.txt` when an iPhone is connected or when
-    /// live phone media/folders are active.
-    static func activeStatusNoteKind(using client: FileProviderADBClient = .shared) -> Bool? {
-        if SharedConstants.isHostAppActiveMarkerPresent {
-            let snapshot = SharedCatalogStore.load()
-            if !snapshot.mediaItems.isEmpty {
-                return nil
+    /// Determines which placeholder/info status `.txt` notes should currently exist at the root.
+    static func activeStatusNoteKinds(
+        using client: FileProviderADBClient = .shared,
+        iphoneClient: FileProviderIPhoneClient = .shared
+    ) -> Set<CordedStatusNoteKind> {
+        let enumerator = FileProviderEnumerator(enumeratedItemIdentifier: .rootContainer)
+        let rootItems = enumerator.currentRootItems()
+        var kinds = Set<CordedStatusNoteKind>()
+        for item in rootItems {
+            if let parsed = CordedItemID(providerIdentifier: item.itemIdentifier),
+               case let .statusNote(kind) = parsed {
+                kinds.insert(kind)
             }
-            // Never show Android ADB Turbo placeholder while an iPhone is connected
-            if snapshot.devices.contains(where: { $0.kind == .iPhone }) {
-                return nil
-            }
-            return snapshot.adbUnauthorized
         }
-
-        switch client.detectStatus() {
-        case .authorized:
-            return nil
-        case .unauthorized:
-            return true
-        case .disconnected:
-            return false
-        }
+        return kinds
     }
 
     private func currentRootItems() -> [FileProviderItem] {
         let snapshot = SharedCatalogStore.load()
 
-        // Path A: Corded.app is active — use live synced catalog & yield USB ADB cleanly
+        // Path A: Corded.app is active — use live synced catalog & yield both standalone USB clients
         if SharedConstants.isHostAppActiveMarkerPresent {
             client.yieldUSBToHostApp()
+            iphoneClient.yieldToHostApp()
             if !snapshot.mediaItems.isEmpty {
                 let topFolders = extractImmediateChildFolders(parentPath: "", from: snapshot.mediaItems)
                 let items = topFolders.map { folderPath in
@@ -352,37 +354,83 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             if snapshot.devices.contains(where: { $0.kind == .iPhone }) {
                 return []
             }
-            return [FileProviderItem(statusNoteIsUnauthorized: snapshot.adbUnauthorized)]
+            return [FileProviderItem(statusNote: snapshot.adbUnauthorized ? .adbUnauthorized : .disconnected)]
         }
 
-        // Path B: Corded.app is closed — enumerate directly via standalone ADB
-        switch client.detectStatus() {
+        // Path B: Corded.app is closed — support standalone ADB (Android) + opt-in standalone ImageCapture (iPhone)
+        var items: [FileProviderItem] = []
+
+        let adbStatus = client.detectStatus()
+        switch adbStatus {
         case .authorized(let serial, _):
             let folders = client.listRootFolders(serial: serial)
-            let items = folders.map { FileProviderItem(remoteEntry: $0) }
-            Self.recordKnownRootIDs(Set(items.map { $0.itemIdentifier.rawValue }))
-            return items
+            items.append(contentsOf: folders.map { FileProviderItem(remoteEntry: $0) })
         case .unauthorized:
-            return [FileProviderItem(statusNoteIsUnauthorized: true)]
+            items.append(FileProviderItem(statusNote: .adbUnauthorized))
         case .disconnected:
-            return [FileProviderItem(statusNoteIsUnauthorized: false)]
+            break
         }
+
+        let hasAppleUSB = iphoneClient.hasAppleMobileUSBDevice()
+        let standaloneIPhoneEnabled = FinderSettingsStore.load().standaloneIPhoneFinderEnabled
+
+        if hasAppleUSB {
+            if standaloneIPhoneEnabled {
+                switch iphoneClient.ensureReady(timeout: 7.0) {
+                case .ready(_, let latestDate, let wasTruncated, let totalOnDevice):
+                    let stats = iphoneClient.folderStats()
+                    items.append(FileProviderItem(
+                        folderRelativePath: "Media",
+                        modificationDate: latestDate ?? stats.latestDate,
+                        versionTag: stats.versionTag
+                    ))
+                    if wasTruncated {
+                        items.append(FileProviderItem(statusNote: .iPhoneTruncated, totalDeviceCount: totalOnDevice))
+                    }
+                case .locked:
+                    items.append(FileProviderItem(statusNote: .iPhoneLocked))
+                case .empty, .error:
+                    if items.isEmpty {
+                        items.append(FileProviderItem(statusNote: .iPhoneLocked))
+                    }
+                case .disconnected:
+                    break
+                }
+            } else {
+                iphoneClient.yieldToHostApp()
+                if items.isEmpty {
+                    items.append(FileProviderItem(statusNote: .iPhoneOpenApp))
+                }
+            }
+        } else {
+            iphoneClient.yieldToHostApp()
+        }
+
+        if items.isEmpty {
+            return [FileProviderItem(statusNote: .disconnected)]
+        }
+
+        let deduped = Self.deduplicateByID(items)
+        Self.recordKnownRootIDs(Set(deduped.map { $0.itemIdentifier.rawValue }))
+        return deduped
     }
 
     /// Working-set enumeration used by `fileproviderd` to track domain-wide changes.
     /// In Path A (host app active), includes all discovered folders (with deterministic child-count/date
     /// versions) and files so nested folders like `DCIM/DJI Album` update immediately in Finder.
-    /// In Path B (standalone ADB), reports root folders with live phone mtimes without recursive USB walks.
+    /// In Path B (standalone ADB / standalone iPhone), reports ONLY root items so `fileproviderd`
+    /// never eagerly pulls 25,000+ items into RAM/SQLite until the user opens a folder.
     private func currentWorkingSetItems() -> [FileProviderItem] {
         let snapshot = SharedCatalogStore.load()
 
         if SharedConstants.isHostAppActiveMarkerPresent {
             client.yieldUSBToHostApp()
+            iphoneClient.yieldToHostApp()
             guard !snapshot.mediaItems.isEmpty else {
                 if snapshot.devices.contains(where: { $0.kind == .iPhone }) {
                     return []
                 }
-                return [FileProviderItem(statusNoteIsUnauthorized: snapshot.adbUnauthorized)]
+                return [FileProviderItem(statusNote: snapshot.adbUnauthorized ? .adbUnauthorized : .disconnected)]
             }
 
             let allFolders = extractAllFolderPaths(from: snapshot.mediaItems)
@@ -407,6 +455,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
 
         if SharedConstants.isHostAppActiveMarkerPresent {
             client.yieldUSBToHostApp()
+            iphoneClient.yieldToHostApp()
             // Never report an empty subfolder while the host app hasn't populated its catalog yet;
             // returning `.serverUnreachable` prevents `fileproviderd` from permanently caching it empty.
             guard !snapshot.mediaItems.isEmpty else {
@@ -426,6 +475,19 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             }
             items.append(contentsOf: directFiles.map { FileProviderItem(bridgeMediaRecord: $0) })
             return Self.deduplicateByID(items)
+        }
+
+        // Path B (standalone iPhone): enumerate bounded `Media` catalog directly via ImageCaptureCore
+        if norm == "Media",
+           FinderSettingsStore.load().standaloneIPhoneFinderEnabled,
+           iphoneClient.hasAppleMobileUSBDevice() {
+            switch iphoneClient.ensureReady(timeout: 7.0) {
+            case .ready:
+                let entries = iphoneClient.cachedEntries()
+                return Self.deduplicateByID(entries.map { FileProviderItem(standaloneIPhoneEntry: $0) })
+            case .locked, .empty, .error, .disconnected:
+                throw NSFileProviderError(.serverUnreachable)
+            }
         }
 
         guard case let .authorized(serial, _) = client.detectStatus() else {

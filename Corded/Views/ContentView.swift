@@ -87,23 +87,50 @@ struct ContentView: View {
             ScrollView {
                 switch coordinator.groupingMode {
                 case .yearAndMonth:
-                    LazyVStack(alignment: .leading, spacing: 28, pinnedViews: []) {
+                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                         ForEach(coordinator.yearGroups) { yearGroup in
-                            VStack(alignment: .leading, spacing: 18) {
-                                yearBannerHeader(for: yearGroup, isPrimaryHeader: false)
+                            yearBannerHeader(for: yearGroup, isPrimaryHeader: false)
+                                .padding(.horizontal, 24)
+                                .padding(.top, yearGroup.id == coordinator.yearGroups.first?.id ? 20 : 28)
+                                .padding(.bottom, 8)
 
-                                ForEach(yearGroup.months) { monthSection in
-                                    VStack(alignment: .leading, spacing: 11) {
-                                        monthHeader(for: monthSection)
+                            ForEach(yearGroup.months) { monthSection in
+                                Section {
+                                    if coordinator.subdivideByDay && !monthSection.days.isEmpty {
+                                        LazyVStack(alignment: .leading, spacing: 18, pinnedViews: []) {
+                                            ForEach(monthSection.days) { daySection in
+                                                VStack(alignment: .leading, spacing: 9) {
+                                                    daySubHeader(for: daySection)
+                                                    mediaItemsCollection(daySection.items)
+                                                }
+                                            }
+                                        }
+                                        .padding(.horizontal, 24)
+                                        .padding(.top, 8)
+                                        .padding(.bottom, 22)
+                                    } else {
                                         mediaItemsCollection(monthSection.items)
+                                            .padding(.horizontal, 24)
+                                            .padding(.top, 8)
+                                            .padding(.bottom, 22)
                                     }
+                                } header: {
+                                    monthHeader(for: monthSection)
+                                        .padding(.horizontal, 24)
+                                        .padding(.vertical, 8)
+                                        .background {
+                                            VisualEffectView(material: .underWindowBackground, blendingMode: .withinWindow)
+                                                .overlay(alignment: .bottom) {
+                                                    Rectangle()
+                                                        .fill(PDTheme.hairline(scheme).opacity(0.45))
+                                                        .frame(height: 0.5)
+                                                }
+                                        }
                                 }
                             }
                         }
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.top, 20)
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 12)
 
                 case .yearOnly:
                     LazyVStack(alignment: .leading, spacing: 28, pinnedViews: []) {
@@ -270,6 +297,51 @@ struct ContentView: View {
             .buttonStyle(.plain)
             .help(allSelected ? "Deselect all files from \(section.title)" : "Select all files from \(section.title) to copy to Mac")
         }
+    }
+
+    private func daySubHeader(for daySection: TimelineDaySection) -> some View {
+        let allSelected = coordinator.isDayFullySelected(daySection)
+        return HStack(alignment: .center, spacing: 7) {
+            Text(daySection.title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            Text("•")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.quaternary)
+
+            Text("\(daySection.items.count) \(daySection.items.count == 1 ? "item" : "items")")
+                .font(.system(size: 11, weight: .regular).monospacedDigit())
+                .foregroundStyle(.tertiary)
+
+            Rectangle()
+                .fill(PDTheme.hairline(scheme).opacity(0.45))
+                .frame(height: 0.5)
+
+            Button {
+                coordinator.toggleSelection(for: daySection)
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: allSelected ? "checkmark.circle.fill" : "circle.dashed")
+                        .font(.system(size: 9.5, weight: .medium))
+                    Text(allSelected ? "Deselect" : "Select Day")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundStyle(allSelected ? PDTheme.selectionRing : Color.secondary.opacity(0.75))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background {
+                    if allSelected {
+                        Capsule()
+                            .fill(PDTheme.selectionRing.opacity(0.12))
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help(allSelected ? "Deselect all files from \(daySection.title)" : "Select all files from \(daySection.title)")
+        }
+        .padding(.top, 2)
     }
 
     // MARK: - Bespoke Empty States

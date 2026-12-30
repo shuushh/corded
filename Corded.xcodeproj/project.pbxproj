@@ -11,6 +11,7 @@
 		0733902132DD75453D5277E5 /* CordedFileProvider.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B844DEC11A6A07AC7DFCFF93 /* CordedFileProvider.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		15FA8353C9FD8337B204F55C /* libusb-1.0.0.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = 7973EC0C86409036B2E91169 /* libusb-1.0.0.dylib */; };
 		1659E0087B5A213135F868C2 /* CordedApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAD5F8EE2A0E4E5601F8A1CC /* CordedApp.swift */; };
+		16ACEF627FFC338AAB22435B /* ImageCaptureCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FF84A140FF0C71A900845424 /* ImageCaptureCore.framework */; };
 		1B632C2F8D87C9061B6082FD /* FileProviderEnumerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93EF75652357B63131845C1 /* FileProviderEnumerator.swift */; };
 		274B3CDD6FED4B41C1D58532 /* HeroDeviceStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BE86C9A06693F5D31D72362 /* HeroDeviceStripView.swift */; };
 		2AD9AFFF6250D191F31B8272 /* FileProvider.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5EDF96DB5FEFAAE106976298 /* FileProvider.framework */; };
@@ -18,6 +19,8 @@
 		2EAA8E14E64664F47B42B80C /* ADBSetupCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5C74F0199759AA684723B38 /* ADBSetupCardView.swift */; };
 		30ACFFC86FB400740E7E8B08 /* MenuBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60089CCA89FC256460D2D683 /* MenuBarView.swift */; };
 		392644459319AC1F79BF87E3 /* FileProviderADBClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08B3FDC2632A51A193A587A7 /* FileProviderADBClient.swift */; };
+		3D9585D6C1AD1DD92B14BF80 /* FileProviderIPhoneClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0247ADADD2BC37C7E4E26F4A /* FileProviderIPhoneClient.swift */; };
+		406E83F465B443CA9E49B3BD /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 88A5B673206CF7F575B47518 /* IOKit.framework */; };
 		456CB1F2B00D0307C910541C /* LocalMediaThumbnailer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 073BFDA09CBEAB2D683A16C8 /* LocalMediaThumbnailer.swift */; };
 		481FAD2D27B5809ED624FBF6 /* SafeFileTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2D42115ABBB94B228B86322 /* SafeFileTransfer.swift */; };
 		4864650F7FBA1C59ED79B624 /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = E897F10F5B9D3BA010B3062E /* DesignSystem.swift */; };
@@ -91,6 +94,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		0247ADADD2BC37C7E4E26F4A /* FileProviderIPhoneClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileProviderIPhoneClient.swift; sourceTree = "<group>"; };
 		045F5C6F30547CCE7D6ACFC2 /* AndroidDeviceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AndroidDeviceManager.swift; sourceTree = "<group>"; };
 		073BFDA09CBEAB2D683A16C8 /* LocalMediaThumbnailer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalMediaThumbnailer.swift; sourceTree = "<group>"; };
 		08B3FDC2632A51A193A587A7 /* FileProviderADBClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileProviderADBClient.swift; sourceTree = "<group>"; };
@@ -116,6 +120,7 @@
 		85645EF79CE84F15AA4AE8F8 /* CordedFileProvider.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CordedFileProvider.entitlements; sourceTree = "<group>"; };
 		879810D6B2241028FD3061FD /* libmtp.9.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = libmtp.9.dylib; path = Vendor/lib/libmtp.9.dylib; sourceTree = "<group>"; };
 		8851C038FCB4DB78AD758A44 /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
+		88A5B673206CF7F575B47518 /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = System/Library/Frameworks/IOKit.framework; sourceTree = SDKROOT; };
 		8D48C41EA29FA2F0CB620552 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		AAD5F8EE2A0E4E5601F8A1CC /* CordedApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CordedApp.swift; sourceTree = "<group>"; };
 		AB3DEAD694CAD721E45757D1 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
@@ -144,6 +149,8 @@
 			files = (
 				2AD9AFFF6250D191F31B8272 /* FileProvider.framework in Frameworks */,
 				93B0AF9B14770DD9B389EBD3 /* UniformTypeIdentifiers.framework in Frameworks */,
+				16ACEF627FFC338AAB22435B /* ImageCaptureCore.framework in Frameworks */,
+				406E83F465B443CA9E49B3BD /* IOKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -193,6 +200,7 @@
 				8851C038FCB4DB78AD758A44 /* CoreMedia.framework */,
 				5EDF96DB5FEFAAE106976298 /* FileProvider.framework */,
 				FF84A140FF0C71A900845424 /* ImageCaptureCore.framework */,
+				88A5B673206CF7F575B47518 /* IOKit.framework */,
 				879810D6B2241028FD3061FD /* libmtp.9.dylib */,
 				7973EC0C86409036B2E91169 /* libusb-1.0.0.dylib */,
 				62169BBA124F4728FD6A4B59 /* QuickLookThumbnailing.framework */,
@@ -229,6 +237,7 @@
 				85645EF79CE84F15AA4AE8F8 /* CordedFileProvider.entitlements */,
 				E93EF75652357B63131845C1 /* FileProviderEnumerator.swift */,
 				B1DA424B7F60737156158190 /* FileProviderExtension.swift */,
+				0247ADADD2BC37C7E4E26F4A /* FileProviderIPhoneClient.swift */,
 				7CD0801484FF044D5236386C /* FileProviderItem.swift */,
 				8D48C41EA29FA2F0CB620552 /* Info.plist */,
 			);
@@ -451,6 +460,7 @@
 				5EB6A753BD8A126EDAD13781 /* FileProviderADBClient.swift in Sources */,
 				1B632C2F8D87C9061B6082FD /* FileProviderEnumerator.swift in Sources */,
 				B05B230A5DC9C1C67D3570C7 /* FileProviderExtension.swift in Sources */,
+				3D9585D6C1AD1DD92B14BF80 /* FileProviderIPhoneClient.swift in Sources */,
 				B0B6C14A5D2BC9C5A8757B5E /* FileProviderItem.swift in Sources */,
 				481FAD2D27B5809ED624FBF6 /* SafeFileTransfer.swift in Sources */,
 				7CEEDA53C2D5F8FFE9DDF4A0 /* SharedConstants.swift in Sources */,

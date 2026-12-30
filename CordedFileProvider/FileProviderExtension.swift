@@ -4,6 +4,7 @@ import Foundation
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     let domain: NSFileProviderDomain
     private let client = FileProviderADBClient.shared
+    private let iphoneClient = FileProviderIPhoneClient.shared
     private let downloadGuard = FinderDownloadGuard()
     private let fetchConcurrencySemaphore = DispatchSemaphore(
         value: SharedConstants.FinderCachePolicy.maxConcurrentFetches
@@ -19,6 +20,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     }
 
     func invalidate() {
+        iphoneClient.yieldToHostApp()
         evictionScheduler.evictAllTrackedImmediately()
         evictionScheduler.cleanupStaleTempFiles()
     }
@@ -47,13 +49,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 completionHandler(FileProviderItem(rootVersionTag: versionTag), nil)
             }
 
-        case .statusNote(let isUnauthorized):
+        case .statusNote(let kind):
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { return }
-                let activeStatus = FileProviderEnumerator.activeStatusNoteKind(using: self.client)
+                let activeKinds = FileProviderEnumerator.activeStatusNoteKinds(using: self.client, iphoneClient: self.iphoneClient)
                 progress.completedUnitCount = 1
-                if activeStatus == isUnauthorized {
-                    completionHandler(FileProviderItem(statusNoteIsUnauthorized: isUnauthorized), nil)
+                if activeKinds.contains(kind) {
+                    let totalCount = (kind == .iPhoneTruncated) ? self.iphoneClient.folderStats().totalOnDevice : 0
+                    completionHandler(FileProviderItem(statusNote: kind, totalDeviceCount: totalCount), nil)
                 } else {
                     completionHandler(nil, NSFileProviderError(.noSuchItem))
                 }
@@ -64,6 +67,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 guard let self else { return }
                 let norm = CordedItemID.normalize(relativePath)
                 if SharedConstants.isHostAppActiveMarkerPresent {
+                    self.iphoneClient.yieldToHostApp()
                     let snapshot = SharedCatalogStore.load()
                     let stats = FileProviderEnumerator.folderVersionStats(for: norm, in: snapshot.mediaItems)
                     progress.completedUnitCount = 1
@@ -80,6 +84,23 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         completionHandler(nil, NSFileProviderError(.noSuchItem))
                     }
                     return
+                }
+                if norm == "Media",
+                   FinderSettingsStore.load().standaloneIPhoneFinderEnabled,
+                   self.iphoneClient.hasAppleMobileUSBDevice() {
+                    if case .ready(_, let latestDate, _, _) = self.iphoneClient.ensureReady(timeout: 7.0) {
+                        let stats = self.iphoneClient.folderStats()
+                        progress.completedUnitCount = 1
+                        completionHandler(
+                            FileProviderItem(
+                                folderRelativePath: "Media",
+                                modificationDate: latestDate ?? stats.latestDate,
+                                versionTag: stats.versionTag
+                            ),
+                            nil
+                        )
+                        return
+                    }
                 }
                 if case let .authorized(serial, _) = self.client.detectStatus() {
                     let remotePath = CordedItemID.remoteADBPath(for: norm)
@@ -99,10 +120,24 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 let norm = CordedItemID.normalize(relativePath)
                 let snapshot = SharedCatalogStore.load()
 
-                if let rec = Self.findBridgeRecord(relativePath: norm, in: snapshot) {
+                if SharedConstants.isHostAppActiveMarkerPresent,
+                   let rec = Self.findBridgeRecord(relativePath: norm, in: snapshot) {
                     progress.completedUnitCount = 1
                     completionHandler(FileProviderItem(bridgeMediaRecord: rec), nil)
                     return
+                }
+
+                if !SharedConstants.isHostAppActiveMarkerPresent,
+                   norm.hasPrefix("Media/"),
+                   FinderSettingsStore.load().standaloneIPhoneFinderEnabled,
+                   self.iphoneClient.hasAppleMobileUSBDevice() {
+                    let safeName = String(norm.dropFirst("Media/".count))
+                    if case .ready = self.iphoneClient.ensureReady(timeout: 7.0),
+                       let entry = self.iphoneClient.cachedEntry(safeFilename: safeName) {
+                        progress.completedUnitCount = 1
+                        completionHandler(FileProviderItem(standaloneIPhoneEntry: entry), nil)
+                        return
+                    }
                 }
 
                 if !SharedConstants.isHostAppActiveMarkerPresent,
@@ -139,15 +174,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         }
 
         switch parsed {
-        case .statusNote(let isUnauthorized):
-            let filename = FileProviderStatusContent.filename(isUnauthorized: isUnauthorized)
-            let body = FileProviderStatusContent.bodyText(isUnauthorized: isUnauthorized)
+        case .statusNote(let kind):
+            let totalCount = (kind == .iPhoneTruncated) ? self.iphoneClient.folderStats().totalOnDevice : 0
+            let filename = FileProviderStatusContent.filename(for: kind)
+            let body = FileProviderStatusContent.bodyText(for: kind, totalDeviceCount: totalCount)
             let tempURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("\(UUID().uuidString)_\(filename)", isDirectory: false)
             do {
                 try Data(body.utf8).write(to: tempURL, options: .atomic)
                 progress.completedUnitCount = 100
-                completionHandler(tempURL, FileProviderItem(statusNoteIsUnauthorized: isUnauthorized), nil)
+                completionHandler(tempURL, FileProviderItem(statusNote: kind, totalDeviceCount: totalCount), nil)
             } catch {
                 completionHandler(nil, nil, error)
             }
@@ -201,7 +237,80 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     return
                 }
 
-                // Path B: Direct ADB pull when Corded.app is closed
+                // Path B1: Opt-in standalone iPhone pull via memory-bounded ImageCaptureCore when Corded.app is closed
+                if !SharedConstants.isHostAppActiveMarkerPresent,
+                   norm.hasPrefix("Media/"),
+                   FinderSettingsStore.load().standaloneIPhoneFinderEnabled,
+                   self.iphoneClient.hasAppleMobileUSBDevice() {
+                    if progress.isCancelled {
+                        completionHandler(nil, nil, CocoaError(.userCancelled))
+                        return
+                    }
+                    let safeName = String(norm.dropFirst("Media/".count))
+                    guard case .ready = self.iphoneClient.ensureReady(timeout: 7.0),
+                          let entry = self.iphoneClient.cachedEntry(safeFilename: safeName) else {
+                        completionHandler(nil, nil, NSFileProviderError(.noSuchItem))
+                        return
+                    }
+                    if let blockError = self.checkDownloadGuard(
+                        itemIdentifier: itemIdentifier,
+                        filename: entry.safeFilename,
+                        fileSize: entry.fileSize
+                    ) {
+                        completionHandler(nil, nil, blockError)
+                        return
+                    }
+                    guard self.acquireFetchSlot(progress: progress) else {
+                        self.downloadGuard.endFetch(
+                            itemIdentifier: itemIdentifier,
+                            fileSize: entry.fileSize,
+                            succeeded: false
+                        )
+                        completionHandler(nil, nil, CocoaError(.userCancelled))
+                        return
+                    }
+                    let item = FileProviderItem(standaloneIPhoneEntry: entry)
+                    self.iphoneClient.downloadFile(safeFilename: safeName, progress: progress) { [weak self] result in
+                        self?.fetchConcurrencySemaphore.signal()
+                        switch result {
+                        case .success(let localTempURL):
+                            self?.downloadGuard.endFetch(
+                                itemIdentifier: itemIdentifier,
+                                fileSize: entry.fileSize,
+                                succeeded: true
+                            )
+                            self?.evictionScheduler.recordMaterialized(
+                                identifier: itemIdentifier,
+                                fileSize: entry.fileSize
+                            )
+                            completionHandler(localTempURL, item, nil)
+                        case .failure(let error):
+                            self?.downloadGuard.endFetch(
+                                itemIdentifier: itemIdentifier,
+                                fileSize: entry.fileSize,
+                                succeeded: false
+                            )
+                            if (error as NSError).domain == NSCocoaErrorDomain &&
+                               (error as NSError).code == CocoaError.userCancelled.rawValue {
+                                completionHandler(nil, nil, CocoaError(.userCancelled))
+                                return
+                            }
+                            let detail = error.localizedDescription
+                            SharedConstants.postFinderGuardNotice("Finder could not download \"\(entry.safeFilename)\": \(detail)")
+                            completionHandler(nil, nil, NSError(
+                                domain: NSFileProviderErrorDomain,
+                                code: NSFileProviderError.cannotSynchronize.rawValue,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey: detail,
+                                    NSLocalizedFailureReasonErrorKey: detail
+                                ]
+                            ))
+                        }
+                    }
+                    return
+                }
+
+                // Path B2: Direct ADB pull when Corded.app is closed
                 if case let .authorized(serial, _) = self.client.detectStatus() {
                     if progress.isCancelled {
                         completionHandler(nil, nil, CocoaError(.userCancelled))
@@ -366,6 +475,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         .appendingPathComponent("\(UUID().uuidString)_\(SafeFileTransfer.sanitizeFilename(rec.filename))")
                     do {
                         try FileManager.default.moveItem(at: stagedURL, to: tempURL)
+                        // Touch temp file mtime to "now" so stale-temp cleanup never mistakes
+                        // a photo's original EXIF date (months/years old) for an orphaned temp file!
+                        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: tempURL.path)
                         progress.completedUnitCount = 100
                         finishOnce(tempURL, FileProviderItem(bridgeMediaRecord: rec), nil)
                     } catch {
@@ -632,6 +744,7 @@ private final class FinderEvictionScheduler {
     private let queue = DispatchQueue(label: "com.corded.fileprovider.eviction", qos: .utility)
     private let lock = NSLock()
     private var tracked: [NSFileProviderItemIdentifier: TrackedItem] = [:]
+    private var lastTempCleanupDate: Date = .distantPast
 
     init(domain: NSFileProviderDomain) {
         self.domain = domain
@@ -680,7 +793,14 @@ private final class FinderEvictionScheduler {
         for oldID in overflowIDs {
             attemptEviction(for: oldID)
         }
-        cleanupStaleTempFiles()
+        let shouldSweep = lock.withLock { () -> Bool in
+            guard Date().timeIntervalSince(lastTempCleanupDate) >= 300.0 else { return false }
+            lastTempCleanupDate = Date()
+            return true
+        }
+        if shouldSweep {
+            cleanupStaleTempFiles()
+        }
     }
 
     func evictAllTrackedImmediately() {
@@ -755,16 +875,18 @@ private final class FinderEvictionScheduler {
             let tmpDir = fm.temporaryDirectory
             guard let entries = try? fm.contentsOfDirectory(
                 at: tmpDir,
-                includingPropertiesForKeys: [.contentModificationDateKey],
+                includingPropertiesForKeys: [.contentModificationDateKey, .addedToDirectoryDateKey, .creationDateKey],
                 options: [.skipsHiddenFiles]
             ) else { return }
 
-            let cutoff = Date().addingTimeInterval(-180.0)
+            let cutoff = Date().addingTimeInterval(-600.0)
             for url in entries {
                 // Never delete the active ADB UNIX domain socket
                 if url.pathExtension == "sock" { continue }
-                let modDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantFuture
-                if modDate < cutoff {
+                let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .addedToDirectoryDateKey, .creationDateKey])
+                let dates = [vals?.addedToDirectoryDate, vals?.contentModificationDate, vals?.creationDate].compactMap { $0 }
+                let newest = dates.max() ?? .distantFuture
+                if newest < cutoff {
                     try? fm.removeItem(at: url)
                 }
             }

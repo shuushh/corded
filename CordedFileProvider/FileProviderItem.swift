@@ -2,25 +2,34 @@ import FileProvider
 import Foundation
 import UniformTypeIdentifiers
 
-/// Single canonical identifier scheme shared across BOTH the Corded.app bridge AND direct ADB,
-/// guaranteeing macOS Finder can NEVER create duplicate `DCIM 2` / `Pictures 2` folders.
+enum CordedStatusNoteKind: String, Equatable, CaseIterable {
+    case disconnected = "status-disconnected"
+    case adbUnauthorized = "status-unauthorized"
+    case iPhoneOpenApp = "status-iphone-open-app"
+    case iPhoneLocked = "status-iphone-locked"
+    case iPhoneTruncated = "status-iphone-truncated"
+}
+
+/// Single canonical identifier scheme shared across BOTH the Corded.app bridge, direct ADB,
+/// and standalone iPhone ImageCaptureCore, preventing duplicate folders in Finder.
 enum CordedItemID: Equatable {
     case root
-    case statusNote(isUnauthorized: Bool)
-    /// Relative path under phone storage root (e.g. `"DCIM"` or `"DCIM/Camera"`).
+    case statusNote(CordedStatusNoteKind)
+    /// Relative path under phone storage root (e.g. `"DCIM"`, `"DCIM/Camera"`, or `"Media"`).
     case folder(relativePath: String)
-    /// Relative path under phone storage root (e.g. `"DCIM/Camera/PXL_20260505.jpg"`).
+    /// Relative path under phone storage root (e.g. `"DCIM/Camera/PXL_20260505.jpg"` or `"Media/IMG_1234.HEIC"`).
     case file(relativePath: String)
 
-    static let disconnectedRawID = "status-disconnected"
-    static let unauthorizedRawID = "status-unauthorized"
+    static let disconnectedRawID = CordedStatusNoteKind.disconnected.rawValue
+    static let unauthorizedRawID = CordedStatusNoteKind.adbUnauthorized.rawValue
+    static let allStatusNoteRawIDs: Set<String> = Set(CordedStatusNoteKind.allCases.map(\.rawValue))
 
     var providerIdentifier: NSFileProviderItemIdentifier {
         switch self {
         case .root:
             return .rootContainer
-        case .statusNote(let isUnauthorized):
-            return NSFileProviderItemIdentifier(isUnauthorized ? Self.unauthorizedRawID : Self.disconnectedRawID)
+        case .statusNote(let kind):
+            return NSFileProviderItemIdentifier(kind.rawValue)
         case .folder(let relativePath):
             return NSFileProviderItemIdentifier("dir:\(Self.encode(Self.normalize(relativePath)))")
         case .file(let relativePath):
@@ -34,12 +43,8 @@ enum CordedItemID: Equatable {
             return
         }
         let raw = providerIdentifier.rawValue
-        if raw == Self.disconnectedRawID {
-            self = .statusNote(isUnauthorized: false)
-            return
-        }
-        if raw == Self.unauthorizedRawID {
-            self = .statusNote(isUnauthorized: true)
+        if let noteKind = CordedStatusNoteKind(rawValue: raw) {
+            self = .statusNote(noteKind)
             return
         }
         if raw.hasPrefix("dir:") {
@@ -101,14 +106,24 @@ enum CordedItemID: Equatable {
 }
 
 enum FileProviderStatusContent {
-    static func filename(isUnauthorized: Bool) -> String {
-        isUnauthorized
-            ? "Tap Allow USB Debugging on Phone.txt"
-            : "Connect phone & enable ADB Turbo.txt"
+    static func filename(for kind: CordedStatusNoteKind) -> String {
+        switch kind {
+        case .adbUnauthorized:
+            return "Tap Allow USB Debugging on Phone.txt"
+        case .disconnected:
+            return "Connect phone & enable ADB Turbo.txt"
+        case .iPhoneOpenApp:
+            return "Open Corded App to Browse iPhone.txt"
+        case .iPhoneLocked:
+            return "Unlock iPhone & Tap Trust.txt"
+        case .iPhoneTruncated:
+            return "Open Corded for Full iPhone Library.txt"
+        }
     }
 
-    static func bodyText(isUnauthorized: Bool) -> String {
-        if isUnauthorized {
+    static func bodyText(for kind: CordedStatusNoteKind, totalDeviceCount: Int = 0) -> String {
+        switch kind {
+        case .adbUnauthorized:
             return """
             Corded — Waiting for USB Debugging Approval
             ===========================================
@@ -123,19 +138,59 @@ enum FileProviderStatusContent {
             All browsing and copying through Corded is strictly read-only and 100% offline.
             Originals always stay safely untouched on your phone.
             """
-        } else {
+        case .disconnected:
             return """
             Corded — Live USB Finder Explorer
             =================================
 
             No authorized phone is currently connected.
 
-            To browse your phone's DCIM, Pictures, Movies, and Download folders directly in Finder:
-            1. Connect your phone to your Mac with a USB cable.
-            2. Open the Corded app (or enable USB Debugging on Android and tap "Allow").
+            To browse your phone's folders directly in Finder:
+            1. Connect your iPhone or Android to your Mac with a USB cable.
+            2. Open the Corded app (or enable USB Debugging on Android / Background iPhone Finder in Corded Settings).
             3. Finder will automatically reload with your phone's live folders and files.
 
             All transfers are strictly offline and read-only—originals stay untouched on your phone.
+            """
+        case .iPhoneOpenApp:
+            return """
+            Corded — iPhone Detected Over USB
+            =================================
+
+            Your iPhone is connected, and the Corded app is currently closed.
+
+            To browse and copy your iPhone photos/videos in Finder:
+            • Open the Corded app (recommended for instant browsing and full libraries), OR
+            • Enable "Browse iPhone in Finder when Corded is closed" in Corded → Settings.
+
+            All transfers are strictly offline and read-only—originals stay untouched on your iPhone.
+            """
+        case .iPhoneLocked:
+            return """
+            Corded — Unlock Your iPhone
+            ===========================
+
+            Your iPhone is connected over USB, but it is locked or waiting for Trust approval.
+
+            1. Unlock your iPhone screen.
+            2. Tap "Trust This Computer" if prompted.
+            3. Close and reopen the Corded folder in Finder (or open the Corded app).
+
+            All transfers are strictly offline and read-only—originals stay untouched on your iPhone.
+            """
+        case .iPhoneTruncated:
+            let cap = SharedConstants.FinderCachePolicy.maxStandaloneIPhoneItems
+            let totalLine = totalDeviceCount > cap
+                ? "Your iPhone has \(totalDeviceCount) items; Finder is showing the newest \(cap) items to protect Mac memory while Corded is closed."
+                : "Finder is showing the newest \(cap) items to protect Mac memory while Corded is closed."
+            return """
+            Corded — Standalone Finder Memory Protection
+            ============================================
+
+            \(totalLine)
+
+            Open the Corded app to browse and copy your complete iPhone photo & video library
+            with zero memory cap.
             """
         }
     }
@@ -178,19 +233,19 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         super.init()
     }
 
-    /// Graceful empty-state `.txt` status item
-    init(statusNoteIsUnauthorized isUnauthorized: Bool) {
-        let textData = Data(FileProviderStatusContent.bodyText(isUnauthorized: isUnauthorized).utf8)
-        self.itemIdentifier = CordedItemID.statusNote(isUnauthorized: isUnauthorized).providerIdentifier
+    /// Graceful empty-state or info `.txt` status item
+    init(statusNote kind: CordedStatusNoteKind, totalDeviceCount: Int = 0) {
+        let textData = Data(FileProviderStatusContent.bodyText(for: kind, totalDeviceCount: totalDeviceCount).utf8)
+        self.itemIdentifier = CordedItemID.statusNote(kind).providerIdentifier
         self.parentItemIdentifier = .rootContainer
-        self.filename = FileProviderStatusContent.filename(isUnauthorized: isUnauthorized)
+        self.filename = FileProviderStatusContent.filename(for: kind)
         self.contentType = .plainText
         self.documentSize = NSNumber(value: textData.count)
         self.creationDate = Date()
         self.contentModificationDate = Date()
         self.capabilities = [.allowsReading]
         self.fileSystemFlags = [.userReadable, .userWritable]
-        let verTag = isUnauthorized ? "unauth-v7" : "disc-v7"
+        let verTag = "\(kind.rawValue)-v8-\(totalDeviceCount)"
         self.itemVersion = NSFileProviderItemVersion(
             contentVersion: Data(verTag.utf8),
             metadataVersion: Data(verTag.utf8)
@@ -254,8 +309,8 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         self.contentModificationDate = modificationDate
         // Keep files unlocked (`userWritable` + `.allowsWriting`) so copies dragged out to
         // ~/Downloads or Desktop are normal unlocked Mac files (no BSD `uchg` Locked flag),
-        // while still disallowing delete/rename/reparent and rejecting all writes in `modifyItem`.
-        self.capabilities = [.allowsReading]
+        // while `modifyItem` acknowledges benign read-side xattr touches and rejects actual edits.
+        self.capabilities = [.allowsReading, .allowsWriting]
         self.fileSystemFlags = [.userReadable, .userWritable]
         let ver = "v7-\(fileSize)-\(Int(modificationDate.timeIntervalSince1970))"
         self.itemVersion = NSFileProviderItemVersion(
@@ -288,6 +343,15 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
             filename: safeName,
             fileSize: record.fileSize,
             modificationDate: record.creationDate
+        )
+    }
+
+    convenience init(standaloneIPhoneEntry entry: StandaloneIPhoneEntry) {
+        self.init(
+            fileRelativePath: "Media/\(entry.safeFilename)",
+            filename: entry.safeFilename,
+            fileSize: entry.fileSize,
+            modificationDate: entry.creationDate
         )
     }
 
