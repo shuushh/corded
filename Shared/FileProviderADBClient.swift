@@ -187,20 +187,28 @@ final class FileProviderADBClient {
     }
 
     /// Lists immediate children (subfolders and files) of a remote directory on the phone.
-    func listDirectory(serial: String, remoteDirectory: String) -> [ADBRemoteEntry] {
-        guard isValidSerial(serial), isValidRemotePath(remoteDirectory) else { return [] }
+    /// Throws on invalid paths or ADB failures so callers never mistake a transient error for an empty folder.
+    func listDirectoryThrowing(serial: String, remoteDirectory: String) throws -> [ADBRemoteEntry] {
+        guard isValidSerial(serial), isValidRemotePath(remoteDirectory) else {
+            throw SafeTransferError.pathTraversalDetected
+        }
         // `ls -lnL` follows `/sdcard` symlink cleanly and outputs numeric size, date, and intact filenames
         let target = remoteDirectory.hasSuffix("/") ? remoteDirectory : remoteDirectory + "/"
-        guard let output = try? runADB(arguments: ["-s", serial, "shell", "ls", "-lnL", target], timeout: 10.0) else {
-            return []
-        }
+        let quotedTarget = SafeFileTransfer.posixShellQuote(target)
+        let output = try runADB(arguments: ["-s", serial, "shell", "ls", "-lnL", "--", quotedTarget], timeout: 10.0)
 
         let entries = parseLSOutput(output, parentDirectory: remoteDirectory, serial: serial)
         cacheEntries(entries)
         return entries
     }
 
+    /// Lists immediate children (subfolders and files) of a remote directory on the phone.
+    func listDirectory(serial: String, remoteDirectory: String) -> [ADBRemoteEntry] {
+        (try? listDirectoryThrowing(serial: serial, remoteDirectory: remoteDirectory)) ?? []
+    }
+
     /// Queries metadata for a single remote path if not currently cached (e.g. after extension restart).
+    /// Never synthesizes a zero-byte fallback entry (which would bypass the 500 MB Finder download guard).
     func statEntry(serial: String, remotePath: String, expectedDirectory: Bool) -> ADBRemoteEntry? {
         if let cached = cachedEntry(serial: serial, remotePath: remotePath) {
             return cached
@@ -216,17 +224,14 @@ final class FileProviderADBClient {
             }
         }
 
-        // Fallback single entry descriptor when parent listing was skipped
-        let fallback = ADBRemoteEntry(
-            serial: serial,
-            remotePath: remotePath,
-            name: SafeFileTransfer.sanitizeFilename(targetName),
-            isDirectory: expectedDirectory,
-            fileSize: 0,
-            modificationDate: Date()
-        )
-        cacheEntries([fallback])
-        return fallback
+        // Direct single-entry stat via `ls -lnLd -- <quoted>` so real file sizes are always known
+        let quotedPath = SafeFileTransfer.posixShellQuote(remotePath)
+        guard let output = try? runADB(arguments: ["-s", serial, "shell", "ls", "-lnLd", "--", quotedPath], timeout: 6.0),
+              let entry = parseSingleLSEntry(output, remotePath: remotePath, expectedDirectory: expectedDirectory, serial: serial) else {
+            return nil
+        }
+        cacheEntries([entry])
+        return entry
     }
 
     // MARK: - On-Demand Safe File Pull (Atomic .part + Progress + Cancellation)
@@ -273,9 +278,8 @@ final class FileProviderADBClient {
             process.arguments = ["-L", self.adbSocketArgument, "-s", serial, "pull", remotePath, partURL.path]
             process.environment = self.offlineEnvironment()
 
-            let stdoutPipe = Pipe()
             let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
+            process.standardOutput = FileHandle.nullDevice
             process.standardError = stderrPipe
 
             progress.totalUnitCount = max(expectedSize, 1)
@@ -300,8 +304,8 @@ final class FileProviderADBClient {
 
             do {
                 try process.run()
-                _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
                 let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                try? stderrPipe.fileHandleForReading.close()
                 process.waitUntilExit()
                 monitorTimer.cancel()
 
@@ -368,8 +372,7 @@ final class FileProviderADBClient {
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
 
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        let (outData, errData) = Self.readPipesConcurrently(stdoutPipe: stdoutPipe, stderrPipe: stderrPipe)
         process.waitUntilExit()
         timeoutWork.cancel()
 
@@ -384,6 +387,29 @@ final class FileProviderADBClient {
             String(data: outData, encoding: .utf8) ?? "",
             String(data: errData, encoding: .utf8) ?? ""
         )
+    }
+
+    private static func readPipesConcurrently(stdoutPipe: Pipe, stderrPipe: Pipe) -> (Data, Data) {
+        let group = DispatchGroup()
+        var outData = Data()
+        var errData = Data()
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            try? stdoutPipe.fileHandleForReading.close()
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            try? stderrPipe.fileHandleForReading.close()
+            group.leave()
+        }
+
+        group.wait()
+        return (outData, errData)
     }
 
     func isValidSerial(_ serial: String) -> Bool {
@@ -419,6 +445,52 @@ final class FileProviderADBClient {
         metadataLock.withLock {
             metadataCache[cacheKey(serial: serial, remotePath: remotePath)]
         }
+    }
+
+    private func parseSingleLSEntry(
+        _ output: String,
+        remotePath: String,
+        expectedDirectory: Bool,
+        serial: String
+    ) -> ADBRemoteEntry? {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .newlines)
+            if line.isEmpty { continue }
+            let isDir = line.hasPrefix("d")
+            let isFile = line.hasPrefix("-")
+            guard isDir || isFile else { continue }
+            if isDir != expectedDirectory { continue }
+
+            let fields = splitLSFields(line, maxFields: 8)
+            guard fields.count == 8 else { continue }
+
+            let size: Int64
+            if isDir {
+                size = 0
+            } else {
+                guard let parsedSize = Int64(fields[4]), parsedSize >= 0 else { return nil }
+                size = parsedSize
+            }
+
+            let dateStr = "\(fields[5]) \(fields[6])"
+            let parsedDate = df.date(from: dateStr) ?? Date()
+            let targetName = (remotePath as NSString).lastPathComponent
+            guard !targetName.isEmpty else { return nil }
+
+            return ADBRemoteEntry(
+                serial: serial,
+                remotePath: remotePath,
+                name: targetName,
+                isDirectory: isDir,
+                fileSize: size,
+                modificationDate: parsedDate
+            )
+        }
+        return nil
     }
 
     private func parseLSOutput(_ output: String, parentDirectory: String, serial: String) -> [ADBRemoteEntry] {

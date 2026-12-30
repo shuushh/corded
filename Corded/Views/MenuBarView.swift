@@ -79,7 +79,6 @@ struct MenuBarView: View {
             Divider()
 
             Button("Quit Corded") {
-                coordinator.shutdown()
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q")

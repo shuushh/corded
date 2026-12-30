@@ -51,6 +51,9 @@ typedef int (*MTPBridgeMediaBatchCallback)(const MTPFileInfoC *files, int count,
 
 void mtp_bridge_init(void);
 void mtp_bridge_close_active_session(void);
+/// Signals any in-flight MTP scan/download to abort and attempts to close the active session
+/// within `max_wait_ms` milliseconds without blocking the caller indefinitely.
+void mtp_bridge_request_abort_and_close(int max_wait_ms);
 
 /// Read-only USB bus check (does NOT claim any USB interface) for Apple iPhone/iPad devices.
 bool mtp_bridge_has_apple_mobile_usb_device(void);

@@ -106,6 +106,18 @@ targets:
             done
           fi
 
+          # Bundle LICENSE, THIRD_PARTY_NOTICES.md, and third-party license texts
+          LIC_DIR="${RES_DIR}/Licenses"
+          mkdir -p "${LIC_DIR}"
+          cp -f "${PROJECT_DIR}/LICENSE" "${LIC_DIR}/LICENSE"
+          cp -f "${PROJECT_DIR}/THIRD_PARTY_NOTICES.md" "${LIC_DIR}/THIRD_PARTY_NOTICES.md"
+          if [ -d "${PROJECT_DIR}/Licenses" ]; then
+            cp -f "${PROJECT_DIR}/Licenses/"*.txt "${LIC_DIR}/"
+          fi
+          if [ -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" ]; then
+            cp -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" "${LIC_DIR}/ADB_NOTICE.txt"
+          fi
+
           # Strip Finder/quarantine/provenance xattrs so codesign succeeds cleanly
           APP_BUNDLE="${BUILT_PRODUCTS_DIR}/${WRAPPER_NAME}"
           xattr -cr "${APP_BUNDLE}" || true

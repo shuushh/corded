@@ -166,8 +166,8 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         self.capabilities = [.allowsReading, .allowsContentEnumerating]
         self.fileSystemFlags = [.userReadable, .userExecutable]
         self.itemVersion = NSFileProviderItemVersion(
-            contentVersion: Data("root-v6".utf8),
-            metadataVersion: Data("root-v6".utf8)
+            contentVersion: Data("root-v7".utf8),
+            metadataVersion: Data("root-v7".utf8)
         )
         super.init()
     }
@@ -184,7 +184,7 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         self.contentModificationDate = Date()
         self.capabilities = [.allowsReading, .allowsWriting]
         self.fileSystemFlags = [.userReadable, .userWritable]
-        let verTag = isUnauthorized ? "unauth-v6" : "disc-v6"
+        let verTag = isUnauthorized ? "unauth-v7" : "disc-v7"
         self.itemVersion = NSFileProviderItemVersion(
             contentVersion: Data(verTag.utf8),
             metadataVersion: Data(verTag.utf8)
@@ -193,7 +193,11 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
     }
 
     /// Unified folder item (works identically for bridge AND direct ADB)
-    init(folderRelativePath relativePath: String, modificationDate: Date = Date()) {
+    init(
+        folderRelativePath relativePath: String,
+        modificationDate: Date? = nil,
+        versionTag: String? = nil
+    ) {
         let norm = CordedItemID.normalize(relativePath)
         self.itemIdentifier = CordedItemID.folder(relativePath: norm).providerIdentifier
         let parent = (norm as NSString).deletingLastPathComponent
@@ -206,13 +210,23 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         self.filename = SafeFileTransfer.sanitizeFilename(leaf.isEmpty ? "DCIM" : leaf)
         self.contentType = .folder
         self.documentSize = nil
-        self.creationDate = modificationDate
-        self.contentModificationDate = modificationDate
+        let resolvedDate = modificationDate ?? Date(timeIntervalSince1970: 0)
+        self.creationDate = resolvedDate
+        self.contentModificationDate = resolvedDate
         self.capabilities = [.allowsReading, .allowsContentEnumerating]
         self.fileSystemFlags = [.userReadable, .userExecutable]
+        let verSuffix: String
+        if let versionTag, !versionTag.isEmpty {
+            verSuffix = versionTag
+        } else if let modificationDate {
+            verSuffix = "m\(Int(modificationDate.timeIntervalSince1970))"
+        } else {
+            verSuffix = "static"
+        }
+        let ver = "dir-v7-\(norm)-\(verSuffix)"
         self.itemVersion = NSFileProviderItemVersion(
-            contentVersion: Data("dir-v6-\(norm)".utf8),
-            metadataVersion: Data("dir-v6-\(norm)".utf8)
+            contentVersion: Data(ver.utf8),
+            metadataVersion: Data(ver.utf8)
         )
         super.init()
     }
@@ -237,7 +251,7 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         // while still disallowing delete/rename/reparent and rejecting all writes in `modifyItem`.
         self.capabilities = [.allowsReading, .allowsWriting]
         self.fileSystemFlags = [.userReadable, .userWritable]
-        let ver = "v6-\(fileSize)-\(Int(modificationDate.timeIntervalSince1970))"
+        let ver = "v7-\(fileSize)-\(Int(modificationDate.timeIntervalSince1970))"
         self.itemVersion = NSFileProviderItemVersion(
             contentVersion: Data(ver.utf8),
             metadataVersion: Data(ver.utf8)

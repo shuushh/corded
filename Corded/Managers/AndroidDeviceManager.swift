@@ -47,8 +47,13 @@ struct MTPStorageInspection {
 /// Manages wired USB Android devices with dual ADB Turbo (primary fast mode over private local UNIX socket)
 /// and MTP (automatic plug-and-play fallback via bundled libmtp/libusb).
 final class AndroidDeviceManager {
+    private struct TrackedProcess {
+        let process: Process
+        let cancelGroup: UUID?
+    }
+
     private let processLock = NSLock()
-    private var runningProcesses: Set<Process> = []
+    private var runningProcesses: [ObjectIdentifier: TrackedProcess] = [:]
     private var pollingTask: Task<Void, Never>?
     private var isShuttingDown = false
     private var hasPerformedColdADBReset = false
@@ -290,7 +295,8 @@ final class AndroidDeviceManager {
 
     func inspectADBStorage(serial: String) async -> [DeviceStorageVolume] {
         guard (try? validateADBSerial(serial)) != nil else { return [] }
-        guard let output = try? await runADB(arguments: ["-s", serial, "shell", "df", "-k", "/sdcard"], timeout: 5.0) else {
+        let quotedPath = SafeFileTransfer.posixShellQuote("/sdcard")
+        guard let output = try? await runADB(arguments: ["-s", serial, "shell", "df", "-k", "--", quotedPath], timeout: 5.0) else {
             return []
         }
         // Parse `df -k /sdcard` second line: Filesystem 1K-blocks Used Available Use% Mounted
@@ -355,7 +361,8 @@ final class AndroidDeviceManager {
         var seenPaths = Set<String>()
         for root in roots {
             if isCancelled() { return }
-            let output = (try? await runADB(arguments: ["-s", device.serial, "shell", "ls", "-lnR", root], timeout: 15.0)) ?? ""
+            let quotedRoot = SafeFileTransfer.posixShellQuote(root)
+            let output = (try? await runADB(arguments: ["-s", device.serial, "shell", "ls", "-lnR", "--", quotedRoot], timeout: 15.0)) ?? ""
             let folderLabel = URL(fileURLWithPath: root).lastPathComponent
             let parsed = parseRecursiveLSOutput(
                 output,
@@ -486,7 +493,8 @@ final class AndroidDeviceManager {
             return nil
         }
 
-        let fullArgs = ["-L", adbSocketArgument, "-s", serial, "exec-out", "cat", remotePath]
+        let quotedRemotePath = SafeFileTransfer.posixShellQuote(remotePath)
+        let fullArgs = ["-L", adbSocketArgument, "-s", serial, "exec-out", "cat", "--", quotedRemotePath]
 
         return await Task.detached(priority: .utility) { [weak self] in
             guard let self, !self.isShuttingDown else { return nil }
@@ -496,9 +504,8 @@ final class AndroidDeviceManager {
             process.environment = self.offlineADBEnvironment()
 
             let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
             process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
+            process.standardError = FileHandle.nullDevice
 
             self.trackProcess(process)
             defer { self.untrackProcess(process) }
@@ -510,6 +517,7 @@ final class AndroidDeviceManager {
                 }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.0, execute: timeoutWork)
                 let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                try? stdoutPipe.fileHandleForReading.close()
                 process.waitUntilExit()
                 timeoutWork.cancel()
 
@@ -537,6 +545,7 @@ final class AndroidDeviceManager {
         _ item: MediaItem,
         to destinationDirectory: URL,
         policy: DuplicateResolutionPolicy,
+        cancelGroup: UUID? = nil,
         isCancelled: @escaping () -> Bool,
         progressHandler: @escaping (Int64, Int64) -> Void
     ) async throws -> (finalURL: URL, skippedAsDuplicate: Bool) {
@@ -562,6 +571,7 @@ final class AndroidDeviceManager {
                 item: item,
                 to: destinationDirectory,
                 policy: policy,
+                cancelGroup: cancelGroup,
                 isCancelled: isCancelled,
                 progressHandler: progressHandler
             )
@@ -592,6 +602,7 @@ final class AndroidDeviceManager {
         item: MediaItem,
         to destinationDirectory: URL,
         policy: DuplicateResolutionPolicy,
+        cancelGroup: UUID?,
         isCancelled: @escaping () -> Bool,
         progressHandler: @escaping (Int64, Int64) -> Void
     ) async throws -> (finalURL: URL, skippedAsDuplicate: Bool) {
@@ -623,7 +634,9 @@ final class AndroidDeviceManager {
 
             _ = try await runADB(
                 arguments: ["-s", serial, "pull", remotePath, partURL.path],
-                timeout: 3600.0
+                timeout: 3600.0,
+                cancelGroup: cancelGroup,
+                isCancelled: isCancelled
             )
             monitorTask.cancel()
 
@@ -748,10 +761,10 @@ final class AndroidDeviceManager {
     func shutdownCleanly() {
         isShuttingDown = true
         stopADBPolling()
-        mtp_bridge_close_active_session()
+        mtp_bridge_request_abort_and_close(300)
 
         let active = processLock.withLock { () -> [Process] in
-            let copy = Array(runningProcesses)
+            let copy = runningProcesses.values.map(\.process)
             runningProcesses.removeAll()
             return copy
         }
@@ -765,13 +778,13 @@ final class AndroidDeviceManager {
         killProc.executableURL = adbURL
         killProc.arguments = ["-L", adbSocketArgument, "kill-server"]
         killProc.environment = offlineADBEnvironment()
-        killProc.standardOutput = Pipe()
-        killProc.standardError = Pipe()
+        killProc.standardOutput = FileHandle.nullDevice
+        killProc.standardError = FileHandle.nullDevice
         do {
             try killProc.run()
-            let deadline = Date().addingTimeInterval(1.5)
+            let deadline = Date().addingTimeInterval(0.6)
             while killProc.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
+                Thread.sleep(forTimeInterval: 0.03)
             }
             if killProc.isRunning {
                 killProc.terminate()
@@ -782,9 +795,18 @@ final class AndroidDeviceManager {
         try? FileManager.default.removeItem(atPath: adbUnixSocketPath)
     }
 
-    func cancelActiveADBTransfers() {
-        let active = processLock.withLock { Array(runningProcesses) }
-        for proc in active where proc.isRunning {
+    /// Terminates active ADB subprocesses belonging to `cancelGroup` (or all if `nil`),
+    /// ensuring cancelling a batch copy never kills concurrent Finder pulls or device probes.
+    func cancelActiveADBTransfers(group cancelGroup: UUID? = nil) {
+        let targets = processLock.withLock { () -> [Process] in
+            runningProcesses.values.compactMap { entry in
+                if let cancelGroup, entry.cancelGroup != cancelGroup {
+                    return nil
+                }
+                return entry.process
+            }
+        }
+        for proc in targets where proc.isRunning {
             proc.terminate()
         }
     }
@@ -800,72 +822,126 @@ final class AndroidDeviceManager {
         return env
     }
 
-    private func trackProcess(_ process: Process) {
-        processLock.withLock {
-            runningProcesses.insert(process)
+    private func trackProcess(_ process: Process, cancelGroup: UUID? = nil) {
+        _ = processLock.withLock {
+            runningProcesses[ObjectIdentifier(process)] = TrackedProcess(process: process, cancelGroup: cancelGroup)
         }
     }
 
     private func untrackProcess(_ process: Process) {
-        processLock.withLock {
-            runningProcesses.remove(process)
+        _ = processLock.withLock {
+            runningProcesses.removeValue(forKey: ObjectIdentifier(process))
         }
     }
 
     /// Executes the bundled `adb` binary over a private sandbox-local UNIX domain socket (`-L localfilesystem:...`)
     /// with an explicit argument array — zero shell interpolation, zero TCP/network usage!
-    private func runADB(arguments: [String], timeout: TimeInterval) async throws -> String {
-        try await runADBWithStderr(arguments: arguments, timeout: timeout).stdout
+    private func runADB(
+        arguments: [String],
+        timeout: TimeInterval,
+        cancelGroup: UUID? = nil,
+        isCancelled: (() -> Bool)? = nil
+    ) async throws -> String {
+        try await runADBWithStderr(
+            arguments: arguments,
+            timeout: timeout,
+            cancelGroup: cancelGroup,
+            isCancelled: isCancelled
+        ).stdout
     }
 
-    private func runADBWithStderr(arguments: [String], timeout: TimeInterval) async throws -> (stdout: String, stderr: String) {
+    private func runADBWithStderr(
+        arguments: [String],
+        timeout: TimeInterval,
+        cancelGroup: UUID? = nil,
+        isCancelled: (() -> Bool)? = nil
+    ) async throws -> (stdout: String, stderr: String) {
         guard !isShuttingDown else { throw AndroidTransferError.cancelled }
+        if isCancelled?() == true || Task.isCancelled { throw AndroidTransferError.cancelled }
         guard let adbURL = bundledADBURL else { throw AndroidTransferError.bundledADBMissing }
 
         let fullArgs = ["-L", adbSocketArgument] + arguments
 
-        return try await Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { throw AndroidTransferError.cancelled }
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { throw AndroidTransferError.cancelled }
 
-            let process = Process()
-            process.executableURL = adbURL
-            process.arguments = fullArgs
-            process.environment = self.offlineADBEnvironment()
+                let process = Process()
+                process.executableURL = adbURL
+                process.arguments = fullArgs
+                process.environment = self.offlineADBEnvironment()
 
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
 
-            self.trackProcess(process)
-            defer { self.untrackProcess(process) }
+                self.trackProcess(process, cancelGroup: cancelGroup)
+                defer { self.untrackProcess(process) }
 
-            try process.run()
-
-            let timeoutWork = DispatchWorkItem {
-                if process.isRunning {
-                    process.terminate()
+                // Re-check cancellation AFTER tracking so a concurrent cancel call can never miss this process
+                if self.isShuttingDown || isCancelled?() == true || Task.isCancelled {
+                    throw AndroidTransferError.cancelled
                 }
-            }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
 
-            let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            timeoutWork.cancel()
+                try process.run()
 
-            let stdout = String(data: outData, encoding: .utf8) ?? ""
-            let stderr = String(data: errData, encoding: .utf8) ?? ""
+                // Re-check right after launch in case cancel fired between track and run
+                if self.isShuttingDown || isCancelled?() == true || Task.isCancelled {
+                    if process.isRunning { process.terminate() }
+                }
 
-            if process.terminationReason == .uncaughtSignal {
-                throw AndroidTransferError.cancelled
+                let timeoutWork = DispatchWorkItem {
+                    if process.isRunning {
+                        process.terminate()
+                    }
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+
+                let (outData, errData) = Self.readPipesConcurrently(stdoutPipe: stdoutPipe, stderrPipe: stderrPipe)
+                process.waitUntilExit()
+                timeoutWork.cancel()
+
+                let stdout = String(data: outData, encoding: .utf8) ?? ""
+                let stderr = String(data: errData, encoding: .utf8) ?? ""
+
+                if process.terminationReason == .uncaughtSignal || isCancelled?() == true {
+                    throw AndroidTransferError.cancelled
+                }
+                if process.terminationStatus != 0 {
+                    let message = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw AndroidTransferError.adbCommandFailed(message.isEmpty ? "Exit status \(process.terminationStatus)" : message)
+                }
+                return (stdout, stderr)
+            }.value
+        } onCancel: { [weak self] in
+            if let cancelGroup {
+                self?.cancelActiveADBTransfers(group: cancelGroup)
             }
-            if process.terminationStatus != 0 {
-                let message = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                throw AndroidTransferError.adbCommandFailed(message.isEmpty ? "Exit status \(process.terminationStatus)" : message)
-            }
-            return (stdout, stderr)
-        }.value
+        }
+    }
+
+    private static func readPipesConcurrently(stdoutPipe: Pipe, stderrPipe: Pipe) -> (Data, Data) {
+        let group = DispatchGroup()
+        var outData = Data()
+        var errData = Data()
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            try? stdoutPipe.fileHandleForReading.close()
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            try? stderrPipe.fileHandleForReading.close()
+            group.leave()
+        }
+
+        group.wait()
+        return (outData, errData)
     }
 
     // MARK: - Input Validation & Output Parsing

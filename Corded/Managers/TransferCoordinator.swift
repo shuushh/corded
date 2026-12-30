@@ -76,12 +76,50 @@ final class TransferCoordinator: ObservableObject {
     private var storageMetadataByDevice: [String: (model: String, serial: String, volumes: [DeviceStorageVolume], folders: [String])] = [:]
     private var importedRecords: [SharedMediaRecord] = []
 
+    private final class TransferCancelToken: @unchecked Sendable {
+        let id = UUID()
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.withLock { cancelled }
+        }
+
+        func cancel() {
+            lock.withLock { cancelled = true }
+        }
+    }
+
+    private final class HostHeartbeatGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopped = false
+
+        func writeActiveIfRunning() -> Bool {
+            lock.withLock {
+                guard !stopped else { return false }
+                SharedConstants.setHostAppActiveMarker(true)
+                return true
+            }
+        }
+
+        func stopAndClearMarker() {
+            lock.withLock {
+                stopped = true
+                SharedConstants.setHostAppActiveMarker(false)
+            }
+        }
+    }
+
     private var deviceRefreshTask: Task<Void, Never>?
+    private var hostHeartbeatTask: Task<Void, Never>?
     private var finderRequestTask: Task<Void, Never>?
     private var mediaScanTask: Task<Void, Never>?
     private var scanCancelFlag = false
     private var transferTask: Task<Void, Never>?
+    private var activeBatchCancelToken: TransferCancelToken?
     private var cancelRequested = false
+    private var hasShutDown = false
+    private let heartbeatGate = HostHeartbeatGate()
     private var securityScopedDestination: URL?
     private var lastSyncedCatalogFingerprint: String = ""
     private var inFlightThumbnailIDs: Set<String> = []
@@ -99,9 +137,9 @@ final class TransferCoordinator: ObservableObject {
             destinationURL = SharedConstants.defaultDestinationURL
         }
         ensureDestinationDirectoryExists()
-        // Immediately mark host app active & signal FileProvider to yield USB ADB before scanning!
+        // Immediately mark host app active before registering the FileProvider domain & scanning
         SharedConstants.setHostAppActiveMarker(true)
-        signalFinderDomainRefresh()
+        startHostHeartbeat()
         wireManagers()
         registerFileProviderDomain()
         purgeBridgeStagingAndLegacyMirror()
@@ -292,18 +330,37 @@ final class TransferCoordinator: ObservableObject {
     // MARK: - Lifecycle
 
     func shutdown() {
+        guard !hasShutDown else { return }
+        hasShutDown = true
+
+        hostHeartbeatTask?.cancel()
+        hostHeartbeatTask = nil
+
         deviceRefreshTask?.cancel()
         finderRequestTask?.cancel()
         androidThumbnailWorkerTask?.cancel()
         cancelMediaScan()
+        activeBatchCancelToken?.cancel()
+        cancelRequested = true
         transferTask?.cancel()
         iPhoneManager.stop()
         androidManager.shutdownCleanly()
         securityScopedDestination?.stopAccessingSecurityScopedResource()
         // Mark host app inactive for Finder File Provider before quitting
-        SharedConstants.setHostAppActiveMarker(false)
+        heartbeatGate.stopAndClearMarker()
         SharedCatalogStore.save(.empty)
         signalFinderDomainRefresh()
+    }
+
+    private func startHostHeartbeat() {
+        hostHeartbeatTask?.cancel()
+        let gate = heartbeatGate
+        hostHeartbeatTask = Task.detached(priority: .utility) {
+            while !Task.isCancelled {
+                guard gate.writeActiveIfRunning() else { return }
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+            }
+        }
     }
 
     private func cancelMediaScan() {
@@ -368,7 +425,6 @@ final class TransferCoordinator: ObservableObject {
 
             while !Task.isCancelled {
                 guard let self else { return }
-                SharedConstants.setHostAppActiveMarker(true)
                 let hasApple = await Task.detached(priority: .utility) {
                     mtp_bridge_has_apple_mobile_usb_device()
                 }.value
@@ -818,16 +874,26 @@ final class TransferCoordinator: ObservableObject {
 
     func cancelTransfer() {
         cancelRequested = true
+        let batchGroup = activeBatchCancelToken?.id
+        activeBatchCancelToken?.cancel()
         transferTask?.cancel()
-        androidManager.cancelActiveADBTransfers()
+        if let batchGroup {
+            androidManager.cancelActiveADBTransfers(group: batchGroup)
+        }
         progress.statusMessage = "Cancelling copy…"
     }
 
     func exportSingleItemForDrag(_ item: MediaItem) async -> URL? {
         ensureDestinationDirectoryExists()
         cancelMediaScan()
+        let dragToken = TransferCancelToken()
         do {
-            let result = try await transferSingleItem(item, into: destinationURL) { _, _ in }
+            let result = try await transferSingleItem(
+                item,
+                into: destinationURL,
+                cancelGroup: dragToken.id,
+                isCancelled: { dragToken.isCancelled }
+            ) { _, _ in }
             recordImportedItem(item, finalURL: result.finalURL)
             return result.finalURL
         } catch {
@@ -841,6 +907,8 @@ final class TransferCoordinator: ObservableObject {
         cancelMediaScan()
         ensureDestinationDirectoryExists()
 
+        let batchToken = TransferCancelToken()
+        activeBatchCancelToken = batchToken
         cancelRequested = false
         bannerNotice = nil
 
@@ -863,10 +931,16 @@ final class TransferCoordinator: ObservableObject {
 
         transferTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                self.cancelRequested = false
+                if self.activeBatchCancelToken === batchToken {
+                    self.activeBatchCancelToken = nil
+                }
+            }
             var cumulativeCompletedBytes: Int64 = 0
 
             for (index, item) in items.enumerated() {
-                if self.cancelRequested || Task.isCancelled { break }
+                if batchToken.isCancelled || self.cancelRequested || Task.isCancelled { break }
 
                 self.progress.currentFileName = item.sanitizedFilename
                 self.progress.currentFileBytes = 0
@@ -874,7 +948,12 @@ final class TransferCoordinator: ObservableObject {
                 self.progress.statusMessage = "Copying to Mac (\(index + 1) of \(items.count))…"
 
                 do {
-                    let result = try await self.transferSingleItem(item, into: destDir) { sent, total in
+                    let result = try await self.transferSingleItem(
+                        item,
+                        into: destDir,
+                        cancelGroup: batchToken.id,
+                        isCancelled: { batchToken.isCancelled }
+                    ) { sent, total in
                         Task { @MainActor [weak self] in
                             guard let self else { return }
                             self.progress.currentFileBytes = sent
@@ -903,13 +982,13 @@ final class TransferCoordinator: ObservableObject {
                     }
                     self.progress.completedFiles += 1
                 } catch {
-                    if self.cancelRequested || Task.isCancelled { break }
+                    if batchToken.isCancelled || self.cancelRequested || Task.isCancelled { break }
                     self.progress.failedFiles += 1
                     self.progress.completedFiles += 1
                 }
             }
 
-            let cancelled = self.cancelRequested || Task.isCancelled
+            let cancelled = batchToken.isCancelled || self.cancelRequested || Task.isCancelled
             let copied = self.progress.completedFiles - self.progress.skippedDuplicates - self.progress.failedFiles
             let skipped = self.progress.skippedDuplicates
             let failed = self.progress.failedFiles
@@ -934,22 +1013,27 @@ final class TransferCoordinator: ObservableObject {
     private func transferSingleItem(
         _ item: MediaItem,
         into destDir: URL,
+        policy: DuplicateResolutionPolicy? = nil,
+        cancelGroup: UUID? = nil,
+        isCancelled: @escaping () -> Bool = { false },
         progressHandler: @escaping (Int64, Int64) -> Void
     ) async throws -> (finalURL: URL, skippedAsDuplicate: Bool) {
+        let effectivePolicy = policy ?? duplicatePolicy
         switch item.source {
         case .iPhone:
             return try await iPhoneManager.downloadItem(
                 item,
                 to: destDir,
-                policy: duplicatePolicy,
+                policy: effectivePolicy,
                 progressHandler: progressHandler
             )
         case .androidADB, .androidMTP:
             return try await androidManager.downloadItem(
                 item,
                 to: destDir,
-                policy: duplicatePolicy,
-                isCancelled: { self.cancelRequested },
+                policy: effectivePolicy,
+                cancelGroup: cancelGroup,
+                isCancelled: isCancelled,
                 progressHandler: progressHandler
             )
         }
@@ -1320,8 +1404,28 @@ final class TransferCoordinator: ObservableObject {
                 continue
             }
 
+            let finderPullToken = TransferCancelToken()
             do {
-                let result = try await transferSingleItem(mediaItem, into: stageDir) { _, _ in }
+                let result: (finalURL: URL, skippedAsDuplicate: Bool)
+                do {
+                    result = try await transferSingleItem(
+                        mediaItem,
+                        into: stageDir,
+                        policy: .alwaysRename,
+                        cancelGroup: finderPullToken.id,
+                        isCancelled: { finderPullToken.isCancelled }
+                    ) { _, _ in }
+                } catch AndroidTransferError.adbCommandFailed {
+                    // Brief one-shot retry if ADB's local sync pipe was resetting right after a batch cancel
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    result = try await transferSingleItem(
+                        mediaItem,
+                        into: stageDir,
+                        policy: .alwaysRename,
+                        cancelGroup: finderPullToken.id,
+                        isCancelled: { finderPullToken.isCancelled }
+                    ) { _, _ in }
+                }
                 let okResp = FinderPullResponse(
                     requestID: req.requestID,
                     stagedFilename: result.finalURL.lastPathComponent,
@@ -1428,6 +1532,32 @@ final class TransferCoordinator: ObservableObject {
         if let manager = NSFileProviderManager(for: domain) {
             manager.signalEnumerator(for: .rootContainer) { _ in }
             manager.signalEnumerator(for: .workingSet) { _ in }
+            let snapshot = SharedCatalogStore.load()
+            var folderPaths = Set<String>()
+            for rec in snapshot.mediaItems {
+                var folder = rec.folderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if folder.hasPrefix("sdcard/") {
+                    folder = String(folder.dropFirst("sdcard/".count))
+                } else if folder == "sdcard" {
+                    folder = ""
+                } else if folder.hasPrefix("storage/emulated/0/") {
+                    folder = String(folder.dropFirst("storage/emulated/0/".count))
+                }
+                guard !folder.isEmpty else { continue }
+                let parts = folder.split(separator: "/").map(String.init)
+                var current = ""
+                for part in parts {
+                    current = current.isEmpty ? part : "\(current)/\(part)"
+                    folderPaths.insert(current)
+                }
+            }
+            for path in folderPaths {
+                let b64 = Data(path.utf8).base64EncodedString()
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: "=", with: "")
+                manager.signalEnumerator(for: NSFileProviderItemIdentifier("dir:\(b64)")) { _ in }
+            }
         }
     }
 }

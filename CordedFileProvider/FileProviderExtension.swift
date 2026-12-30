@@ -44,8 +44,34 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             completionHandler(FileProviderItem(statusNoteIsUnauthorized: isUnauthorized), nil)
 
         case .folder(let relativePath):
-            progress.completedUnitCount = 1
-            completionHandler(FileProviderItem(folderRelativePath: relativePath), nil)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let norm = CordedItemID.normalize(relativePath)
+                if SharedConstants.isHostAppActiveMarkerPresent {
+                    let snapshot = SharedCatalogStore.load()
+                    let stats = FileProviderEnumerator.folderVersionStats(for: norm, in: snapshot.mediaItems)
+                    progress.completedUnitCount = 1
+                    completionHandler(
+                        FileProviderItem(
+                            folderRelativePath: norm,
+                            modificationDate: stats.latestDate,
+                            versionTag: stats.versionTag
+                        ),
+                        nil
+                    )
+                    return
+                }
+                if case let .authorized(serial, _) = self.client.detectStatus() {
+                    let remotePath = CordedItemID.remoteADBPath(for: norm)
+                    if let entry = self.client.statEntry(serial: serial, remotePath: remotePath, expectedDirectory: true) {
+                        progress.completedUnitCount = 1
+                        completionHandler(FileProviderItem(remoteEntry: entry), nil)
+                        return
+                    }
+                }
+                progress.completedUnitCount = 1
+                completionHandler(FileProviderItem(folderRelativePath: norm), nil)
+            }
 
         case .file(let relativePath):
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -181,13 +207,31 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                                 fileSize: entry.fileSize,
                                 succeeded: false
                             )
-                            completionHandler(nil, nil, error)
+                            let detail = error.localizedDescription
+                            SharedConstants.postFinderGuardNotice("Finder could not download \"\(entry.name)\": \(detail)")
+                            completionHandler(nil, nil, NSError(
+                                domain: NSFileProviderErrorDomain,
+                                code: NSFileProviderError.cannotSynchronize.rawValue,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey: detail,
+                                    NSLocalizedFailureReasonErrorKey: detail
+                                ]
+                            ))
                         }
                     }
                     return
                 }
 
-                completionHandler(nil, nil, NSFileProviderError(.serverUnreachable))
+                let unreachableMsg = "Connected phone is busy or unavailable. Check Corded or reconnect USB."
+                SharedConstants.postFinderGuardNotice("Finder could not download \"\(norm)\": \(unreachableMsg)")
+                completionHandler(nil, nil, NSError(
+                    domain: NSFileProviderErrorDomain,
+                    code: NSFileProviderError.cannotSynchronize.rawValue,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: unreachableMsg,
+                        NSLocalizedFailureReasonErrorKey: unreachableMsg
+                    ]
+                ))
             }
             return progress
 
@@ -247,11 +291,30 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         completionHandler(tempURL, FileProviderItem(bridgeMediaRecord: rec), nil)
                         return
                     } catch {
-                        completionHandler(nil, nil, error)
+                        let detail = error.localizedDescription
+                        SharedConstants.postFinderGuardNotice("Finder could not finalize \"\(rec.filename)\": \(detail)")
+                        completionHandler(nil, nil, NSError(
+                            domain: NSFileProviderErrorDomain,
+                            code: NSFileProviderError.cannotSynchronize.rawValue,
+                            userInfo: [
+                                NSLocalizedDescriptionKey: detail,
+                                NSLocalizedFailureReasonErrorKey: detail
+                            ]
+                        ))
                         return
                     }
                 } else {
-                    completionHandler(nil, nil, CocoaError(.fileReadUnknown))
+                    let detail = resp.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let message = (detail?.isEmpty == false) ? detail! : "Could not fetch file from connected phone."
+                    SharedConstants.postFinderGuardNotice("Finder could not download \"\(rec.filename)\": \(message)")
+                    completionHandler(nil, nil, NSError(
+                        domain: NSFileProviderErrorDomain,
+                        code: NSFileProviderError.cannotSynchronize.rawValue,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: message,
+                            NSLocalizedFailureReasonErrorKey: message
+                        ]
+                    ))
                     return
                 }
             }
@@ -259,7 +322,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         }
 
         try? FileManager.default.removeItem(at: reqURL)
-        completionHandler(nil, nil, NSFileProviderError(.serverUnreachable))
+        let timeoutMsg = "Timed out waiting for Corded to pull \"\(rec.filename)\" over USB."
+        SharedConstants.postFinderGuardNotice(timeoutMsg)
+        completionHandler(nil, nil, NSError(
+            domain: NSFileProviderErrorDomain,
+            code: NSFileProviderError.cannotSynchronize.rawValue,
+            userInfo: [
+                NSLocalizedDescriptionKey: timeoutMsg,
+                NSLocalizedFailureReasonErrorKey: timeoutMsg
+            ]
+        ))
     }
 
     private static func findBridgeRecord(relativePath norm: String, in snapshot: SharedCatalogSnapshot) -> SharedMediaRecord? {
@@ -396,7 +468,7 @@ private final class FinderDownloadGuard {
             let recentCount = recentFetches.count
             let recentByteTotal = recentFetches.reduce(Int64(0)) { $0 + $1.bytes }
 
-            let tooManySimultaneous = activeCount >= 8
+            let tooManySimultaneous = activeCount >= SharedConstants.FinderCachePolicy.maxConcurrentFetches
             let tooManyFilesInBurst = (recentCount + activeCount) >= SharedConstants.FinderCachePolicy.maxFilesPerBurstWindow
             let tooManyBytesInBurst = (recentByteTotal + activeBytes + safeBytes) > SharedConstants.FinderCachePolicy.maxBytesPerBurstWindow
 

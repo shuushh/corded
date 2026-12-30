@@ -25,6 +25,18 @@ find "${STAGE_DIR}/Corded.app" -name ".DS_Store" -delete
 
 APP_STAGED="${STAGE_DIR}/Corded.app"
 
+# Ensure LICENSE, THIRD_PARTY_NOTICES.md, and third-party license texts are bundled before signing
+LIC_DIR="${APP_STAGED}/Contents/Resources/Licenses"
+mkdir -p "${LIC_DIR}"
+cp -f "${PROJECT_DIR}/LICENSE" "${LIC_DIR}/LICENSE"
+cp -f "${PROJECT_DIR}/THIRD_PARTY_NOTICES.md" "${LIC_DIR}/THIRD_PARTY_NOTICES.md"
+if [ -d "${PROJECT_DIR}/Licenses" ]; then
+  cp -f "${PROJECT_DIR}/Licenses/"*.txt "${LIC_DIR}/"
+fi
+if [ -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" ]; then
+  cp -f "${PROJECT_DIR}/Vendor/bin/NOTICE.txt" "${LIC_DIR}/ADB_NOTICE.txt"
+fi
+
 # Inside-out ad-hoc code signing with strict offline entitlements
 codesign --force --sign - "${APP_STAGED}/Contents/Frameworks/libusb-1.0.0.dylib"
 codesign --force --sign - "${APP_STAGED}/Contents/Frameworks/libmtp.9.dylib"
@@ -52,6 +64,31 @@ if otool -L \
   echo "Error: External Homebrew/local library path detected!" >&2
   exit 1
 fi
+
+# Verify every embedded Mach-O binary has deployment target minos <= 14.0
+for bin in \
+  "${APP_STAGED}/Contents/MacOS/Corded" \
+  "${APP_STAGED}/Contents/PlugIns/CordedFileProvider.appex/Contents/MacOS/CordedFileProvider" \
+  "${APP_STAGED}/Contents/Frameworks/libmtp.9.dylib" \
+  "${APP_STAGED}/Contents/Frameworks/libusb-1.0.0.dylib" \
+  "${APP_STAGED}/Contents/Resources/adb" \
+  "${APP_STAGED}/Contents/PlugIns/CordedFileProvider.appex/Contents/Resources/adb"; do
+  minos="$(otool -l "${bin}" | awk '
+    $1 == "cmd" && $2 == "LC_BUILD_VERSION" { in_bv = 1; next }
+    $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" { in_vm = 1; next }
+    $1 == "cmd" { in_bv = 0; in_vm = 0; next }
+    in_bv && $1 == "minos" { print $2; exit }
+    in_vm && $1 == "version" { print $2; exit }
+  ')"
+  if [ -z "${minos}" ]; then
+    echo "Error: Could not determine macOS minos deployment target for ${bin}" >&2
+    exit 1
+  fi
+  if ! awk -v v="${minos}" 'BEGIN { n = split(v, a, "."); maj = a[1] + 0; min = (n >= 2 ? a[2] + 0 : 0); exit (maj < 14 || (maj == 14 && min == 0)) ? 0 : 1 }'; then
+    echo "Error: ${bin} has minos ${minos} (> 14.0), which breaks macOS 14 compatibility!" >&2
+    exit 1
+  fi
+done
 
 # Package clean standalone DMG with Applications shortcut and Corded volume icon
 CREATE_DMG="$(command -v create-dmg || echo /opt/homebrew/bin/create-dmg)"

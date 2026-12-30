@@ -9,25 +9,25 @@
 [getcorded.app](https://getcorded.app)
 
 <p>
-  <a href="[https://github.com/shuushh/corded/releases/latest](https://github.com/shuushh/corded/releases/latest)">
-    <img src="[https://img.shields.io/github/v/release/shuushh/corded?label=Download&color=22C55E&style=flat-square](https://img.shields.io/github/v/release/shuushh/corded?label=Download&color=22C55E&style=flat-square)" alt="Latest Release" />
+  <a href="https://github.com/shuushh/corded/releases/latest">
+    <img src="https://img.shields.io/github/v/release/shuushh/corded?label=Download&color=22C55E&style=flat-square" alt="Latest Release" />
   </a>
-  <img src="[https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(M1%E2%80%93M4)-111827?style=flat-square&logo=apple&logoColor=white](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(M1%E2%80%93M4)-111827?style=flat-square&logo=apple&logoColor=white)" alt="macOS 14+ Apple Silicon (M1–M4)" />
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(M1%2B)-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon (M1+)" />
   <a href="LICENSE">
-    <img src="[https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square](https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square)" alt="MIT License" />
+    <img src="https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square" alt="MIT License" />
   </a>
-  <a href="[https://ko-fi.com/shuushh](https://ko-fi.com/shuushh)">
-    <img src="[https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white](https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)" alt="Support on Ko-fi" />
+  <a href="https://ko-fi.com/shuushh">
+    <img src="https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" />
   </a>
 </p>
 
 <br />
 
-<a href="[https://github.com/shuushh/corded/releases/latest](https://github.com/shuushh/corded/releases/latest)">
-  <img src="[https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20Corded.dmg-Latest%20Release%20(Apple%20Silicon)-111827?style=for-the-badge](https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20Corded.dmg-Latest%20Release%20(Apple%20Silicon)-111827?style=for-the-badge)" alt="Download Corded.dmg" />
+<a href="https://github.com/shuushh/corded/releases/latest">
+  <img src="https://img.shields.io/badge/Download_Corded.dmg-Latest_Release_(Apple_Silicon)-111827?style=for-the-badge&logo=apple&logoColor=white" alt="Download Corded.dmg" />
 </a>
 
-<sub>Free &amp; open source · 100% offline · Zero telemetry · macOS 14 Sonoma or newer (M1+) </sub>
+<sub>Free &amp; open source · 100% offline · Zero telemetry · macOS 14 Sonoma or newer (M1+)</sub>
 
 </div>
 
@@ -72,9 +72,9 @@ I built Corded because I couldn't find a simple, free, and actually reliable app
 
 - **ADB Turbo Mode (Android):** Peak USB-C transfer speeds using a bundled `arm64` `adb` client communicating strictly over a private sandbox UNIX domain socket (zero TCP, zero network). Includes a guided 3-step setup card with automatic 1.5s authorization detection—no manual replugging required.
 - **Standard MTP & iPhone USB Support:** Works out of the box with Android MTP plug-and-play fallback (`libmtp` + `libusb`) and native iPhone/iPad USB via Apple's `ImageCaptureCore` (intelligently gated on Apple USB presence so macOS `ptpcamerad` never hijacks Android MTP).
-- **Live Finder Sidebar Integration:** A native macOS File Provider extension (`Corded`) exposes your phone's real folders (`DCIM`, `Pictures`, `Movies`, `Download`) right in Finder—with on-demand Quick Look (`Spacebar`) and drag-out copying.
+- **Live Finder Sidebar Integration:** A native macOS File Provider extension (`Corded`) exposes your phone's real folders (`DCIM`, `Pictures`, `Movies`, `Download`) right in Finder—with on-demand Quick Look (`Spacebar`), drag-out copying (even with the app closed in ADB Turbo mode), automatic 30s cache eviction, bulk folder download protection, and one-click **Clear Finder Cache** in Settings.
 - **"Copy to Mac" Safety (Read-Only on Phone):** Strict macOS App Sandbox with **no network entitlements** (`network.client` / `network.server` disabled). Writes use atomic `.corded.part` staging, non-overwriting duplicate resolution, path-traversal sanitization, and **zero auto-delete**—originals always stay safely untouched on your phone.
-- **Year + Month Grouping & Sorting:** Edge-to-edge timeline grid and list views with **Year & Month**, **Year Only**, or **Flat** grouping, one-click **Select Month** / **Select Year**, macOS Finder-style sorting (Date, Name, Size, Kind), live filename search, and a floating glass **Copy to Mac** action pill with real-time `MB/s` throughput.
+- **Year + Month Grouping & Sorting:** Edge-to-edge timeline grid and list views with **Year & Month**, **Year Only**, or **Flat** grouping, one-click **Select Month** / **Select Year**, macOS Finder-style sorting (Date, Name, Size, Kind), live filename search, and a docked bottom footer bar with safe **Copy to Mac** selection protection and real-time `MB/s` throughput.
 
 ---
 

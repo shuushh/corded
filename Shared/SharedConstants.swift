@@ -3,10 +3,11 @@ import Foundation
 
 enum SharedConstants {
     static let appGroupIdentifier = "group.com.corded.app"
-    static let fileProviderDomainIdentifier = "com.corded.fileprovider.v6"
+    static let fileProviderDomainIdentifier = "com.corded.fileprovider.v7"
     static let legacyFileProviderDomainIdentifiers = [
         "com.corded.fileprovider.usb",
-        "com.corded.fileprovider.v4"
+        "com.corded.fileprovider.v4",
+        "com.corded.fileprovider.v6"
     ]
     static let fileProviderDomainDisplayName = "Corded"
     static let catalogFilename = "catalog_snapshot.json"

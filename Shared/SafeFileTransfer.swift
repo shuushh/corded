@@ -57,15 +57,47 @@ enum SafeFileTransfer {
         }
 
         // Clamp filename length safely under APFS 255-byte component limit
+        // (leaving headroom for `.<name>.<8-char>.corded.part` and ` (99999)` suffixes)
         if candidate.utf8.count > 220 {
-            let ext = (candidate as NSString).pathExtension
-            let stem = (candidate as NSString).deletingPathExtension
-            let maxStem = max(16, 200 - ext.utf8.count)
-            let truncatedStem = String(stem.prefix(maxStem))
+            let ns = candidate as NSString
+            var ext = ns.pathExtension
+            let stem = ext.isEmpty ? candidate : ns.deletingPathExtension
+
+            if ext.utf8.count > 32 {
+                ext = truncateUTF8(ext, maxBytes: 32)
+            }
+            let reservedForExt = ext.isEmpty ? 0 : (ext.utf8.count + 1)
+            let maxStemBytes = max(1, 220 - reservedForExt)
+            let truncatedStem = truncateUTF8(stem, maxBytes: maxStemBytes)
             candidate = ext.isEmpty ? truncatedStem : "\(truncatedStem).\(ext)"
+            if candidate.isEmpty || candidate == "." {
+                candidate = "IMG_\(UUID().uuidString.prefix(8))"
+            }
         }
 
         return candidate
+    }
+
+    /// Truncates a string on whole extended grapheme cluster boundaries so its UTF-8 byte length
+    /// never exceeds `maxBytes`.
+    private static func truncateUTF8(_ string: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        if string.utf8.count <= maxBytes { return string }
+        var result = ""
+        var byteCount = 0
+        for ch in string {
+            let chBytes = ch.utf8.count
+            if byteCount + chBytes > maxBytes { break }
+            result.append(ch)
+            byteCount += chBytes
+        }
+        return result
+    }
+
+    /// Quotes a remote path or argument with strict POSIX single-quoting for Android's
+    /// `/system/bin/sh` (`adb shell` / `adb exec-out`), preventing word splitting and shell injection.
+    static func posixShellQuote(_ argument: String) -> String {
+        "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// Validates that `candidateURL` resolves strictly inside `destinationDirectory`.
@@ -176,25 +208,43 @@ enum SafeFileTransfer {
         }
 
         let actualSize: Int64 = (try? fm.attributesOfItem(atPath: partURL.path)[.size] as? NSNumber)?.int64Value ?? expectedSize
-        let resolution = try resolveNonOverwritingURL(
-            in: destinationDirectory,
-            rawFilename: rawFilename,
-            expectedSize: actualSize,
-            policy: policy
+        let maxAttempts = 16
+        var lastError: Error?
+
+        for _ in 0..<maxAttempts {
+            let resolution = try resolveNonOverwritingURL(
+                in: destinationDirectory,
+                rawFilename: rawFilename,
+                expectedSize: actualSize,
+                policy: policy
+            )
+
+            if resolution.skippedAsDuplicate {
+                try? fm.removeItem(at: partURL)
+                return (resolution.url, true)
+            }
+
+            do {
+                try fm.moveItem(at: partURL, to: resolution.url)
+                return (resolution.url, false)
+            } catch {
+                let nsErr = error as NSError
+                let isFileExists =
+                    (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileWriteFileExistsError) ||
+                    (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(EEXIST))
+                if isFileExists {
+                    lastError = error
+                    continue
+                }
+                try? fm.removeItem(at: partURL)
+                throw SafeTransferError.atomicCommitFailed(error.localizedDescription)
+            }
+        }
+
+        try? fm.removeItem(at: partURL)
+        throw SafeTransferError.atomicCommitFailed(
+            lastError?.localizedDescription ?? "Could not resolve a unique filename after concurrent collisions."
         )
-
-        if resolution.skippedAsDuplicate {
-            try? fm.removeItem(at: partURL)
-            return (resolution.url, true)
-        }
-
-        do {
-            try fm.moveItem(at: partURL, to: resolution.url)
-            return (resolution.url, false)
-        } catch {
-            try? fm.removeItem(at: partURL)
-            throw SafeTransferError.atomicCommitFailed(error.localizedDescription)
-        }
     }
 
     /// Cleans up a partial `.part` file on error or cancellation.

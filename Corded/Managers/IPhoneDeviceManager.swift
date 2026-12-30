@@ -31,8 +31,16 @@ final class IPhoneDeviceManager: NSObject {
     var onMediaUpdated: ((String, [MediaItem]) -> Void)?
     var onThumbnailReceived: ((String, NSImage) -> Void)?
 
-    private var activeDownloadContinuation: CheckedContinuation<URL, Error>?
-    private var activeDownloadStagingDir: URL?
+    private struct PendingICDownload {
+        let deviceID: String
+        let camera: ICCameraDevice
+        let file: ICCameraFile
+        let stagingDir: URL
+        let continuation: CheckedContinuation<URL, Error>
+    }
+
+    private var activeDownload: PendingICDownload?
+    private var queuedDownloads: [PendingICDownload] = []
     private var isBrowsing = false
 
     override init() {
@@ -65,6 +73,7 @@ final class IPhoneDeviceManager: NSObject {
     }
 
     func stop() {
+        failPendingDownloads(forDeviceID: nil, error: IPhoneTransferError.deviceNotConnected)
         guard isBrowsing || !camerasByID.isEmpty else { return }
         for camera in camerasByID.values {
             camera.requestCloseSession()
@@ -164,7 +173,7 @@ final class IPhoneDeviceManager: NSObject {
 
         let downloadedTempURL: URL
         do {
-            downloadedTempURL = try await performICDownload(camera: camera, file: file, into: stagingDir)
+            downloadedTempURL = try await performICDownload(deviceID: item.deviceID, camera: camera, file: file, into: stagingDir)
             monitorTask.cancel()
         } catch {
             monitorTask.cancel()
@@ -194,25 +203,90 @@ final class IPhoneDeviceManager: NSObject {
         )
     }
 
-    private func performICDownload(camera: ICCameraDevice, file: ICCameraFile, into stagingDir: URL) async throws -> URL {
+    private func performICDownload(
+        deviceID: String,
+        camera: ICCameraDevice,
+        file: ICCameraFile,
+        into stagingDir: URL
+    ) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.main.async {
-                self.activeDownloadContinuation = continuation
-                self.activeDownloadStagingDir = stagingDir
-
-                let options: [ICDownloadOption: Any] = [
-                    .downloadsDirectoryURL: stagingDir,
-                    .deleteAfterSuccessfulDownload: false,
-                    .overwrite: false
-                ]
-                camera.requestDownloadFile(
-                    file,
-                    options: options,
-                    downloadDelegate: self,
-                    didDownloadSelector: #selector(self.didDownloadFile(_:error:options:contextInfo:)),
-                    contextInfo: nil
-                )
+            let request = PendingICDownload(
+                deviceID: deviceID,
+                camera: camera,
+                file: file,
+                stagingDir: stagingDir,
+                continuation: continuation
+            )
+            if Thread.isMainThread {
+                self.queuedDownloads.append(request)
+                if self.activeDownload == nil {
+                    self.startNextDownloadOnMain()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.queuedDownloads.append(request)
+                    if self.activeDownload == nil {
+                        self.startNextDownloadOnMain()
+                    }
+                }
             }
+        }
+    }
+
+    private func startNextDownloadOnMain() {
+        guard activeDownload == nil else { return }
+        while !queuedDownloads.isEmpty {
+            let next = queuedDownloads.removeFirst()
+            guard camerasByID[next.deviceID] != nil else {
+                next.continuation.resume(throwing: IPhoneTransferError.deviceNotConnected)
+                continue
+            }
+            activeDownload = next
+            let options: [ICDownloadOption: Any] = [
+                .downloadsDirectoryURL: next.stagingDir,
+                .deleteAfterSuccessfulDownload: false,
+                .overwrite: false
+            ]
+            next.camera.requestDownloadFile(
+                next.file,
+                options: options,
+                downloadDelegate: self,
+                didDownloadSelector: #selector(self.didDownloadFile(_:error:options:contextInfo:)),
+                contextInfo: nil
+            )
+            return
+        }
+    }
+
+    private func failPendingDownloads(forDeviceID deviceID: String?, error: Error) {
+        if Thread.isMainThread {
+            drainPendingDownloadsOnMain(forDeviceID: deviceID, error: error)
+        } else {
+            DispatchQueue.main.async {
+                self.drainPendingDownloadsOnMain(forDeviceID: deviceID, error: error)
+            }
+        }
+    }
+
+    private func drainPendingDownloadsOnMain(forDeviceID deviceID: String?, error: Error) {
+        if let current = activeDownload,
+           deviceID == nil || current.deviceID == deviceID {
+            activeDownload = nil
+            current.continuation.resume(throwing: error)
+        }
+
+        var remaining: [PendingICDownload] = []
+        for req in queuedDownloads {
+            if deviceID == nil || req.deviceID == deviceID {
+                req.continuation.resume(throwing: error)
+            } else {
+                remaining.append(req)
+            }
+        }
+        queuedDownloads = remaining
+
+        if activeDownload == nil {
+            startNextDownloadOnMain()
         }
     }
 
@@ -312,6 +386,7 @@ extension IPhoneDeviceManager: ICDeviceBrowserDelegate {
         cameraFilesByID.removeValue(forKey: devID)
         mediaByDeviceID.removeValue(forKey: devID)
         lockedStateByDeviceID.removeValue(forKey: devID)
+        failPendingDownloads(forDeviceID: devID, error: IPhoneTransferError.deviceNotConnected)
         if !moreGoing {
             notifyDevicesChanged()
         }
@@ -325,6 +400,7 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
         cameraFilesByID.removeValue(forKey: devID)
         mediaByDeviceID.removeValue(forKey: devID)
         lockedStateByDeviceID.removeValue(forKey: devID)
+        failPendingDownloads(forDeviceID: devID, error: IPhoneTransferError.deviceNotConnected)
         notifyDevicesChanged()
     }
 
@@ -339,6 +415,11 @@ extension IPhoneDeviceManager: ICCameraDeviceDelegate {
     }
 
     func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
+        let devID = deviceIdentifier(for: device)
+        failPendingDownloads(
+            forDeviceID: devID,
+            error: error.map { IPhoneTransferError.downloadFailed($0.localizedDescription) } ?? IPhoneTransferError.deviceNotConnected
+        )
         notifyDevicesChanged()
     }
 
@@ -407,32 +488,40 @@ extension IPhoneDeviceManager: ICCameraDeviceDownloadDelegate {
         options: [String: Any],
         contextInfo: UnsafeMutableRawPointer?
     ) {
-        guard let continuation = activeDownloadContinuation else { return }
-        let stagingDir = activeDownloadStagingDir
-        activeDownloadContinuation = nil
-        activeDownloadStagingDir = nil
+        let savedFilename = options[ICDownloadOption.savedFilename.rawValue] as? String
+        if Thread.isMainThread {
+            completeDownloadOnMain(error: error, savedFilename: savedFilename)
+        } else {
+            DispatchQueue.main.async {
+                self.completeDownloadOnMain(error: error, savedFilename: savedFilename)
+            }
+        }
+    }
+
+    private func completeDownloadOnMain(error: (any Error)?, savedFilename: String?) {
+        guard let current = activeDownload else { return }
+        activeDownload = nil
+        defer { startNextDownloadOnMain() }
 
         if let error = error {
-            continuation.resume(throwing: IPhoneTransferError.downloadFailed(error.localizedDescription))
+            current.continuation.resume(throwing: IPhoneTransferError.downloadFailed(error.localizedDescription))
             return
         }
 
-        if let savedFilename = options[ICDownloadOption.savedFilename.rawValue] as? String,
-           let stagingDir = stagingDir {
-            let candidate = stagingDir.appendingPathComponent(savedFilename)
+        if let savedFilename {
+            let candidate = current.stagingDir.appendingPathComponent(savedFilename)
             if FileManager.default.fileExists(atPath: candidate.path) {
-                continuation.resume(returning: candidate)
+                current.continuation.resume(returning: candidate)
                 return
             }
         }
 
-        if let stagingDir = stagingDir,
-           let files = try? FileManager.default.contentsOfDirectory(at: stagingDir, includingPropertiesForKeys: nil),
+        if let files = try? FileManager.default.contentsOfDirectory(at: current.stagingDir, includingPropertiesForKeys: nil),
            let first = files.first {
-            continuation.resume(returning: first)
+            current.continuation.resume(returning: first)
             return
         }
 
-        continuation.resume(throwing: IPhoneTransferError.downloadFailed("Downloaded file not found in staging folder."))
+        current.continuation.resume(throwing: IPhoneTransferError.downloadFailed("Downloaded file not found in staging folder."))
     }
 }

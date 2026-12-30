@@ -4,12 +4,15 @@
 
 #include <ctype.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static pthread_once_t g_mtp_init_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_mtp_mutex = PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool g_mtp_abort_requested = false;
 
 static LIBMTP_mtpdevice_t *g_active_device = NULL;
 static uint32_t g_active_bus = 0;
@@ -37,6 +40,24 @@ void mtp_bridge_close_active_session(void) {
     pthread_mutex_lock(&g_mtp_mutex);
     close_session_locked();
     pthread_mutex_unlock(&g_mtp_mutex);
+}
+
+void mtp_bridge_request_abort_and_close(int max_wait_ms) {
+    atomic_store(&g_mtp_abort_requested, true);
+    int waited_ms = 0;
+    const int step_ms = 10;
+    while (waited_ms <= max_wait_ms) {
+        if (pthread_mutex_trylock(&g_mtp_mutex) == 0) {
+            close_session_locked();
+            pthread_mutex_unlock(&g_mtp_mutex);
+            return;
+        }
+        if (waited_ms >= max_wait_ms) {
+            break;
+        }
+        usleep((useconds_t)(step_ms * 1000));
+        waited_ms += step_ms;
+    }
 }
 
 bool mtp_bridge_has_apple_mobile_usb_device(void) {
@@ -438,7 +459,7 @@ static void stream_flush(StreamState *st) {
 }
 
 static void stream_emit(StreamState *st, const LIBMTP_file_t *f, int media_kind, const char *root_folder_name) {
-    if (st->cancelled || st->total_emitted >= 15000) return;
+    if (st->cancelled || atomic_load(&g_mtp_abort_requested) || st->total_emitted >= 15000) return;
     MTPFileInfoC *entry = &st->batch[st->batch_count++];
     entry->item_id = f->item_id;
     entry->parent_id = f->parent_id;
@@ -462,7 +483,7 @@ static void stream_scan_folder(LIBMTP_mtpdevice_t *device,
                                int depth,
                                int max_depth,
                                StreamState *st) {
-    if (st->cancelled || depth > max_depth || st->total_emitted >= 15000) {
+    if (st->cancelled || atomic_load(&g_mtp_abort_requested) || depth > max_depth || st->total_emitted >= 15000) {
         return;
     }
 
@@ -482,7 +503,7 @@ static void stream_scan_folder(LIBMTP_mtpdevice_t *device,
     int sub_cap = 0;
 
     // Iterate newest object handles first so recent Camera photos/videos populate immediately
-    for (int i = num_children - 1; i >= 0 && !st->cancelled; i--) {
+    for (int i = num_children - 1; i >= 0 && !st->cancelled && !atomic_load(&g_mtp_abort_requested); i--) {
         LIBMTP_file_t *meta = LIBMTP_Get_Filemetadata(device, children[i]);
         if (meta == NULL) continue;
 
@@ -665,6 +686,9 @@ typedef struct {
 } ProgressAdapter;
 
 static int mtp_progress_trampoline(uint64_t const sent, uint64_t const total, void const * const data) {
+    if (atomic_load(&g_mtp_abort_requested)) {
+        return 1;
+    }
     const ProgressAdapter *adapter = (const ProgressAdapter *)data;
     if (adapter != NULL && adapter->cb != NULL) {
         return adapter->cb(sent, total, adapter->ctx);

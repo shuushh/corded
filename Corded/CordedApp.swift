@@ -12,18 +12,20 @@ final class CordedAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct CordedApp: App {
     @NSApplicationDelegateAdaptor(CordedAppDelegate.self) private var appDelegate
-    @StateObject private var coordinator = TransferCoordinator()
+    @StateObject private var coordinator: TransferCoordinator
+
+    init() {
+        let coord = TransferCoordinator()
+        _coordinator = StateObject(wrappedValue: coord)
+        appDelegate.onWillTerminate = { [weak coord] in
+            coord?.shutdown()
+        }
+    }
 
     var body: some Scene {
         WindowGroup("Corded", id: "main") {
             ContentView(coordinator: coordinator)
                 .frame(minWidth: 740, minHeight: 540)
-                .onAppear {
-                    let coord = coordinator
-                    appDelegate.onWillTerminate = { [weak coord] in
-                        coord?.shutdown()
-                    }
-                }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
