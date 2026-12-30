@@ -491,18 +491,62 @@ final class AndroidDeviceManager {
         return rc == 1
     }
 
-    func fetchMTPThumbnail(busLocation: UInt32, devNum: UInt8, objectID: UInt32) async -> NSImage? {
+    func fetchMTPThumbnail(busLocation: UInt32, devNum: UInt8, objectID: UInt32, isPhoto: Bool) async -> NSImage? {
         await Task.detached(priority: .utility) {
+            // 1. Primary path: fast native MTP GetThumb (~15 KB JPEG in ~10ms)
             var dataPtr: UnsafeMutablePointer<UInt8>?
             var size: UInt32 = 0
             let rc = mtp_bridge_get_thumbnail(busLocation, devNum, objectID, &dataPtr, &size)
-            guard rc == 0, let ptr = dataPtr, size > 0 else {
+            if rc == 0, let ptr = dataPtr, size > 0 {
+                defer { mtp_bridge_free_bytes(ptr) }
+                let data = Data(bytes: ptr, count: Int(size))
+                if let img = Self.decodeThumbnailImage(from: data, maxPixelSize: 360, allowFullImageDecode: true) {
+                    return img
+                }
+            }
+
+            // 2. Fallback for Android photos where MTP GetThumb is unsupported or missing (e.g. Pixel Portrait / PNG):
+            // read only the first 256 KB via MTP GetPartialObject and extract the embedded EXIF thumbnail.
+            guard isPhoto else { return nil }
+            let partialCap: UInt32 = 262_144
+            var headPtr: UnsafeMutablePointer<UInt8>?
+            var headSize: UInt32 = 0
+            let prc = mtp_bridge_get_partial_object(busLocation, devNum, objectID, 0, partialCap, &headPtr, &headSize)
+            guard prc == 0, let hPtr = headPtr, headSize > 0 else {
                 return nil
             }
-            defer { mtp_bridge_free_bytes(ptr) }
-            let data = Data(bytes: ptr, count: Int(size))
-            return NSImage(data: data)
+            defer { mtp_bridge_free_bytes(hPtr) }
+            let headData = Data(bytes: hPtr, count: Int(headSize))
+            return Self.decodeThumbnailImage(from: headData, maxPixelSize: 360, allowFullImageDecode: headSize < partialCap)
         }.value
+    }
+
+    private static func decodeThumbnailImage(from data: Data, maxPixelSize: Int, allowFullImageDecode: Bool) -> NSImage? {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            // Prefer embedded EXIF thumbnail first (works even on a 256 KB partial JPEG header!)
+            let exifOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, exifOptions as CFDictionary) {
+                return NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+            }
+
+            if allowFullImageDecode {
+                let fullOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+                ]
+                if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, fullOptions as CFDictionary) {
+                    return NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+                }
+            }
+        }
+        return allowFullImageDecode ? NSImage(data: data) : nil
     }
 
     /// Streams an in-memory downsampled photo thumbnail directly over ADB Turbo (`exec-out cat`)

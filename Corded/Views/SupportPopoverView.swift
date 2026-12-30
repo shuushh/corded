@@ -12,14 +12,14 @@ enum SupportMethod: String, CaseIterable, Identifiable {
     var urlString: String {
         switch self {
         case .kofi: return "https://ko-fi.com/shuushh"
-        case .revolut: return "https://revolut.me/aalvydas"
+        case .revolut: return "https://revolut.me/shuushh"
         }
     }
 
     var displayHostPath: String {
         switch self {
         case .kofi: return "ko-fi.com/shuushh"
-        case .revolut: return "revolut.me/aalvydas"
+        case .revolut: return "revolut.me/shuushh"
         }
     }
 

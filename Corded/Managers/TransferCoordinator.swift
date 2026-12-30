@@ -61,6 +61,7 @@ final class TransferCoordinator: ObservableObject {
 
     @Published var useFasterADBMode: Bool = true {
         didSet {
+            guard oldValue != useFasterADBMode, !suppressADBToggleSideEffect else { return }
             handleADBTurboToggleChanged()
         }
     }
@@ -156,7 +157,9 @@ final class TransferCoordinator: ObservableObject {
     private static let maxCachedThumbnails = 400
     private var inFlightThumbnailIDs: Set<String> = []
     private var pendingAndroidThumbnailQueue: [MediaItem] = []
+    private var deferredThumbnailItems: [MediaItem] = []
     private var androidThumbnailWorkerTask: Task<Void, Never>?
+    private var suppressADBToggleSideEffect = false
 
     private static let destinationBookmarkKey = "CordedDestinationBookmark"
 
@@ -449,6 +452,7 @@ final class TransferCoordinator: ObservableObject {
         androidThumbnailWorkerTask?.cancel()
         androidThumbnailWorkerTask = nil
         pendingAndroidThumbnailQueue.removeAll()
+        deferredThumbnailItems.removeAll()
         inFlightThumbnailIDs.removeAll()
         thumbnails.removeAll()
         thumbnailOrder.removeAll()
@@ -521,6 +525,11 @@ final class TransferCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.cancelMediaScan()
+                if !self.useFasterADBMode {
+                    self.suppressADBToggleSideEffect = true
+                    self.useFasterADBMode = true
+                    self.suppressADBToggleSideEffect = false
+                }
                 self.adbState = .authorized(serial: entry.serial, model: entry.model)
                 self.showADBSetupCard = false
                 self.bannerNotice = "ADB Turbo connected (\(entry.model.isEmpty ? entry.serial : entry.model)). Switched automatically from MTP."
@@ -622,7 +631,7 @@ final class TransferCoordinator: ObservableObject {
     }
 
     func toggleADBSetupCard() {
-        guard useFasterADBMode, !adbState.isAuthorized, hasAndroidDevice || adbState.isUnauthorized else {
+        guard !adbState.isAuthorized else {
             showADBSetupCard = false
             androidManager.stopADBPolling()
             return
@@ -653,6 +662,7 @@ final class TransferCoordinator: ObservableObject {
 
     func refreshAndroidDevices(forceReloadMedia: Bool) async {
         let previousSelected = selectedDevice
+        let hadAndroidPreviously = !androidDevices.isEmpty
         let discovery = await androidManager.discoverAndroidDevices(preferADBTurbo: useFasterADBMode)
         self.adbState = discovery.adbState
 
@@ -671,8 +681,8 @@ final class TransferCoordinator: ObservableObject {
         if discovery.adbState.isAuthorized {
             self.showADBSetupCard = false
             self.androidManager.stopADBPolling()
-        } else if self.androidDevices.isEmpty && !discovery.adbState.isUnauthorized {
-            // Stop polling and dismiss setup guide automatically if the Android phone was unplugged
+        } else if hadAndroidPreviously && self.androidDevices.isEmpty && !discovery.adbState.isUnauthorized {
+            // Stop polling and dismiss setup guide automatically if an Android phone was unplugged
             self.showADBSetupCard = false
             self.androidManager.stopADBPolling()
         }
@@ -698,11 +708,6 @@ final class TransferCoordinator: ObservableObject {
         let activeIDs = Set(combined.map(\.id))
         mediaCacheByDevice = mediaCacheByDevice.filter { activeIDs.contains($0.key) }
         storageMetadataByDevice = storageMetadataByDevice.filter { activeIDs.contains($0.key) }
-
-        if androidDevices.isEmpty && !adbState.isUnauthorized {
-            showADBSetupCard = false
-            androidManager.stopADBPolling()
-        }
 
         if let currentID = selectedDeviceID, combined.contains(where: { $0.id == currentID }) {
             // Keep current selection; if it has no media loaded yet and isn't scanning, kick off load
@@ -747,6 +752,9 @@ final class TransferCoordinator: ObservableObject {
         if !force, folderFilter == nil, let cached = mediaCacheByDevice[device.id], !cached.isEmpty {
             if selectedDeviceID == device.id {
                 mediaItems = cached
+                for item in filteredMediaItems.prefix(40) {
+                    loadThumbnailIfNeeded(for: item)
+                }
             }
             return
         }
@@ -809,25 +817,69 @@ final class TransferCoordinator: ObservableObject {
         // Step 2: Stream media batches directly into the UI so photos/videos appear within 1–2 seconds!
         let targetDeviceID = device.id
         var seenIDs = Set(mediaItems.map(\.id))
+        let pendingBatchesLock = NSLock()
+        var pendingBatchQueue: [[MediaItem]] = []
+        var batchDrainScheduled = false
 
         mediaScanTask = Task { [weak self] in
             guard let self else { return }
             var wasTruncated = false
+
+            let applyPendingBatches: @MainActor () -> Void = { [weak self] in
+                guard let self, self.selectedDeviceID == targetDeviceID, !scanToken.isCancelled else {
+                    pendingBatchesLock.withLock {
+                        pendingBatchQueue.removeAll()
+                        batchDrainScheduled = false
+                    }
+                    return
+                }
+                let drained: [[MediaItem]] = pendingBatchesLock.withLock {
+                    let copy = pendingBatchQueue
+                    pendingBatchQueue.removeAll()
+                    batchDrainScheduled = false
+                    return copy
+                }
+                var fresh: [MediaItem] = []
+                for batch in drained {
+                    for item in batch where seenIDs.insert(item.id).inserted {
+                        fresh.append(item)
+                    }
+                }
+                guard !fresh.isEmpty else { return }
+
+                let wasEmpty = self.mediaItems.isEmpty
+                var updated = self.mediaItems
+                updated.append(contentsOf: fresh)
+                updated.sort { $0.creationDate > $1.creationDate }
+                self.mediaItems = updated
+                self.mediaCacheByDevice[targetDeviceID] = updated
+                if let lastFolder = fresh.last?.folderName {
+                    self.scanStatusText = "Scanning \(lastFolder)… \(updated.count) items found"
+                }
+
+                // Kick off initial thumbnails right away on the first batch so previews appear immediately
+                if wasEmpty {
+                    for item in self.filteredMediaItems.prefix(24) {
+                        self.loadThumbnailIfNeeded(for: item)
+                    }
+                }
+            }
+
             do {
                 wasTruncated = try await self.androidManager.streamMedia(
                     for: device,
                     folderFilter: folderFilter,
                     isCancelled: { scanToken.isCancelled },
                     onBatch: { batch in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.selectedDeviceID == targetDeviceID, !scanToken.isCancelled else { return }
-                            let fresh = batch.filter { seenIDs.insert($0.id).inserted }
-                            guard !fresh.isEmpty else { return }
-                            self.mediaItems.append(contentsOf: fresh)
-                            self.mediaItems.sort { $0.creationDate > $1.creationDate }
-                            self.mediaCacheByDevice[targetDeviceID] = self.mediaItems
-                            if let lastFolder = fresh.last?.folderName {
-                                self.scanStatusText = "Scanning \(lastFolder)… \(self.mediaItems.count) items found"
+                        let shouldSchedule: Bool = pendingBatchesLock.withLock {
+                            pendingBatchQueue.append(batch)
+                            if batchDrainScheduled { return false }
+                            batchDrainScheduled = true
+                            return true
+                        }
+                        if shouldSchedule {
+                            Task { @MainActor in
+                                applyPendingBatches()
                             }
                         }
                     }
@@ -838,6 +890,9 @@ final class TransferCoordinator: ObservableObject {
                 }
             }
 
+            // Drain any final streamed batches synchronously on MainActor before finishing
+            applyPendingBatches()
+
             guard !scanToken.isCancelled else { return }
             if self.selectedDeviceID == targetDeviceID {
                 self.isRefreshingMedia = false
@@ -846,6 +901,7 @@ final class TransferCoordinator: ObservableObject {
                     self.bannerNotice = "MTP preview capped at 15,000 items or 5 subfolders deep. Enable ADB Turbo in Settings for full library access."
                 }
                 self.syncSharedCatalogToFinder()
+                self.flushDeferredThumbnails()
                 // Kick off throttled real thumbnail extraction for the newest visible items
                 for item in self.filteredMediaItems.prefix(40) {
                     self.loadThumbnailIfNeeded(for: item)
@@ -905,22 +961,52 @@ final class TransferCoordinator: ObservableObject {
             inFlightThumbnailIDs.insert(item.id)
             iPhoneManager.requestThumbnail(for: item)
         case .androidMTP:
-            guard !isRefreshingMedia, !progress.isTransferring else { return }
+            guard item.mtpObjectID != nil else { return }
+            if progress.isTransferring {
+                recordDeferredThumbnail(item)
+                return
+            }
             inFlightThumbnailIDs.insert(item.id)
-            pendingAndroidThumbnailQueue.append(item)
-            startAndroidThumbnailWorkerIfNeeded()
-        case .androidADB:
-            // Pull crisp downsampled in-memory thumbnails for visible photos (<= 20 MB) over ADB Turbo
-            guard item.kind == .photo, item.fileSize > 0, item.fileSize <= 20_000_000,
-                  !isRefreshingMedia, !progress.isTransferring else { return }
-            inFlightThumbnailIDs.insert(item.id)
-            // Keep queue responsive to current viewport (cap backlog at 40 newest requests)
-            if pendingAndroidThumbnailQueue.count >= 40 {
+            if pendingAndroidThumbnailQueue.count >= 50 {
                 let dropped = pendingAndroidThumbnailQueue.removeFirst()
                 inFlightThumbnailIDs.remove(dropped.id)
             }
             pendingAndroidThumbnailQueue.append(item)
             startAndroidThumbnailWorkerIfNeeded()
+        case .androidADB:
+            // Pull crisp downsampled in-memory thumbnails for visible photos (<= 20 MB) over ADB Turbo
+            guard item.kind == .photo, item.remotePath != nil, item.fileSize > 0, item.fileSize <= 20_000_000 else { return }
+            if progress.isTransferring {
+                recordDeferredThumbnail(item)
+                return
+            }
+            inFlightThumbnailIDs.insert(item.id)
+            // Keep queue responsive to current viewport (cap backlog at 50 newest requests)
+            if pendingAndroidThumbnailQueue.count >= 50 {
+                let dropped = pendingAndroidThumbnailQueue.removeFirst()
+                inFlightThumbnailIDs.remove(dropped.id)
+            }
+            pendingAndroidThumbnailQueue.append(item)
+            startAndroidThumbnailWorkerIfNeeded()
+        }
+    }
+
+    private func recordDeferredThumbnail(_ item: MediaItem) {
+        if let idx = deferredThumbnailItems.firstIndex(where: { $0.id == item.id }) {
+            deferredThumbnailItems.remove(at: idx)
+        }
+        deferredThumbnailItems.append(item)
+        if deferredThumbnailItems.count > 60 {
+            deferredThumbnailItems.removeFirst(deferredThumbnailItems.count - 60)
+        }
+    }
+
+    private func flushDeferredThumbnails() {
+        guard !progress.isTransferring, !deferredThumbnailItems.isEmpty else { return }
+        let items = deferredThumbnailItems
+        deferredThumbnailItems.removeAll()
+        for item in items {
+            loadThumbnailIfNeeded(for: item)
         }
     }
 
@@ -930,9 +1016,10 @@ final class TransferCoordinator: ObservableObject {
             defer { self?.androidThumbnailWorkerTask = nil }
             while !Task.isCancelled {
                 guard let self else { return }
-                if self.isRefreshingMedia || self.progress.isTransferring {
+                if self.progress.isTransferring {
                     for queued in self.pendingAndroidThumbnailQueue {
                         self.inFlightThumbnailIDs.remove(queued.id)
+                        self.recordDeferredThumbnail(queued)
                     }
                     self.pendingAndroidThumbnailQueue.removeAll()
                     return
@@ -947,7 +1034,12 @@ final class TransferCoordinator: ObservableObject {
                 switch item.source {
                 case .androidMTP(let bus, let dev):
                     if let objectID = item.mtpObjectID,
-                       let img = await self.androidManager.fetchMTPThumbnail(busLocation: bus, devNum: dev, objectID: objectID) {
+                       let img = await self.androidManager.fetchMTPThumbnail(
+                           busLocation: bus,
+                           devNum: dev,
+                           objectID: objectID,
+                           isPhoto: item.kind == .photo
+                       ) {
                         self.storeThumbnail(img, for: item.id)
                     }
                 case .androidADB(let serial):
@@ -1185,6 +1277,7 @@ final class TransferCoordinator: ObservableObject {
 
             self.progress.isTransferring = false
             self.progress.speedMBps = 0
+            self.flushDeferredThumbnails()
 
             if cancelled {
                 self.bannerNotice = "Copy cancelled safely — partial files cleaned up; originals remain untouched on your phone."

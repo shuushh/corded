@@ -16,6 +16,7 @@ static pthread_mutex_t g_usb_check_mutex = PTHREAD_MUTEX_INITIALIZER;
 static libusb_context *g_usb_check_ctx = NULL;
 static libusb_context *g_mtp_usb_ctx = NULL;
 static atomic_bool g_mtp_abort_requested = false;
+static atomic_int g_mtp_thumb_waiters = 0;
 
 static LIBMTP_mtpdevice_t *g_active_device = NULL;
 static uint32_t g_active_bus = 0;
@@ -574,9 +575,28 @@ typedef struct {
     int total_emitted;
     bool cancelled;
     bool truncated;
+    LIBMTP_mtpdevice_t *device;
+    uint32_t bus_location;
+    uint8_t devnum;
     MTPBridgeMediaBatchCallback cb;
     void *ctx;
 } StreamState;
+
+static void yield_for_thumbnail_waiter_if_needed(StreamState *st) {
+    if (st->cancelled || atomic_load(&g_mtp_abort_requested)) return;
+    if (atomic_load(&g_mtp_thumb_waiters) <= 0) return;
+
+    pthread_mutex_unlock(&g_mtp_mutex);
+    usleep(12000);
+    pthread_mutex_lock(&g_mtp_mutex);
+
+    if (g_active_device != st->device ||
+        g_active_bus != st->bus_location ||
+        g_active_devnum != st->devnum ||
+        atomic_load(&g_mtp_abort_requested)) {
+        st->cancelled = true;
+    }
+}
 
 static void stream_flush(StreamState *st) {
     if (st->batch_count <= 0) return;
@@ -593,6 +613,7 @@ static void stream_flush(StreamState *st) {
         st->batch[i].folder_name = NULL;
     }
     st->batch_count = 0;
+    yield_for_thumbnail_waiter_if_needed(st);
 }
 
 static void stream_emit(StreamState *st, const LIBMTP_file_t *f, int media_kind, const char *folder_path) {
@@ -700,6 +721,10 @@ static void stream_scan_folder(LIBMTP_mtpdevice_t *device,
         }
 
         LIBMTP_destroy_file_t(meta);
+
+        if ((i & 31) == 0) {
+            yield_for_thumbnail_waiter_if_needed(st);
+        }
     }
 
     LIBMTP_FreeMemory(children);
@@ -799,6 +824,9 @@ int mtp_bridge_stream_media(uint32_t bus_location,
 
     StreamState st;
     memset(&st, 0, sizeof(st));
+    st.device = device;
+    st.bus_location = bus_location;
+    st.devnum = devnum;
     st.cb = batch_cb;
     st.ctx = context;
 
@@ -827,7 +855,10 @@ int mtp_bridge_get_thumbnail(uint32_t bus_location,
     *out_data = NULL;
     *out_size = 0;
 
+    atomic_fetch_add(&g_mtp_thumb_waiters, 1);
     pthread_mutex_lock(&g_mtp_mutex);
+    atomic_fetch_sub(&g_mtp_thumb_waiters, 1);
+
     LIBMTP_mtpdevice_t *device = open_device_locked(bus_location, devnum);
     if (device == NULL) {
         pthread_mutex_unlock(&g_mtp_mutex);
@@ -837,6 +868,9 @@ int mtp_bridge_get_thumbnail(uint32_t bus_location,
     unsigned char *raw_thumb = NULL;
     unsigned int raw_size = 0;
     int rc = LIBMTP_Get_Thumbnail(device, item_id, &raw_thumb, &raw_size);
+    if (rc != 0) {
+        LIBMTP_Clear_Errorstack(device);
+    }
     pthread_mutex_unlock(&g_mtp_mutex);
 
     if (rc != 0 || raw_thumb == NULL || raw_size == 0) {
@@ -853,6 +887,61 @@ int mtp_bridge_get_thumbnail(uint32_t bus_location,
     }
     memcpy(copy, raw_thumb, raw_size);
     LIBMTP_FreeMemory(raw_thumb);
+
+    *out_data = copy;
+    *out_size = raw_size;
+    return 0;
+}
+
+int mtp_bridge_get_partial_object(uint32_t bus_location,
+                                  uint8_t devnum,
+                                  uint32_t item_id,
+                                  uint64_t offset,
+                                  uint32_t max_bytes,
+                                  unsigned char **out_data,
+                                  unsigned int *out_size) {
+    mtp_bridge_init();
+    if (out_data == NULL || out_size == NULL || max_bytes == 0) return -1;
+    *out_data = NULL;
+    *out_size = 0;
+
+    atomic_fetch_add(&g_mtp_thumb_waiters, 1);
+    pthread_mutex_lock(&g_mtp_mutex);
+    atomic_fetch_sub(&g_mtp_thumb_waiters, 1);
+
+    LIBMTP_mtpdevice_t *device = open_device_locked(bus_location, devnum);
+    if (device == NULL) {
+        pthread_mutex_unlock(&g_mtp_mutex);
+        return -1;
+    }
+
+    if (!LIBMTP_Check_Capability(device, LIBMTP_DEVICECAP_GetPartialObject)) {
+        pthread_mutex_unlock(&g_mtp_mutex);
+        return -1;
+    }
+
+    unsigned char *raw_data = NULL;
+    unsigned int raw_size = 0;
+    int rc = LIBMTP_GetPartialObject(device, item_id, offset, max_bytes, &raw_data, &raw_size);
+    if (rc != 0) {
+        LIBMTP_Clear_Errorstack(device);
+    }
+    pthread_mutex_unlock(&g_mtp_mutex);
+
+    if (rc != 0 || raw_data == NULL || raw_size == 0) {
+        if (raw_data != NULL) {
+            LIBMTP_FreeMemory(raw_data);
+        }
+        return -1;
+    }
+
+    unsigned char *copy = (unsigned char *)malloc(raw_size);
+    if (copy == NULL) {
+        LIBMTP_FreeMemory(raw_data);
+        return -1;
+    }
+    memcpy(copy, raw_data, raw_size);
+    LIBMTP_FreeMemory(raw_data);
 
     *out_data = copy;
     *out_size = raw_size;

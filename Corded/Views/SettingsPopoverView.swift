@@ -63,9 +63,7 @@ struct SettingsPopoverView: View {
     }
 
     private var canShowADBSetupGuide: Bool {
-        coordinator.useFasterADBMode
-            && !coordinator.adbState.isAuthorized
-            && (coordinator.hasAndroidDevice || coordinator.adbState.isUnauthorized || coordinator.adbState.isUnavailable)
+        !coordinator.adbState.isAuthorized
     }
 
     var body: some View {

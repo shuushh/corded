@@ -189,4 +189,4 @@ Distributed releases bundle or dynamically link against open-source third-party 
 Corded is 100% free, open source, and built with zero ads or tracking. If it saved you some time (or sanity), you can always buy me a coffee:
 
 - **Ko-fi:** [ko-fi.com/shuushh](https://ko-fi.com/shuushh)
-- **Revolut:** [revolut.me/aalvydas](https://revolut.me/aalvydas)
+- **Revolut:** [revolut.me/shuushh](https://revolut.me/shuushh)

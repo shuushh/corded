@@ -29,11 +29,10 @@ struct ContentView: View {
                         availableWidth: windowGeo.size.width
                     )
 
-                    // Inline ADB Setup Card (only shown when viewing an Android phone and ADB isn't authorized yet)
+                    // Inline ADB Setup Card (shown when requested and ADB isn't authorized yet, hidden while browsing iPhone)
                     if coordinator.showADBSetupCard,
                        !coordinator.adbState.isAuthorized,
-                       coordinator.selectedDevice?.kind == .android,
-                       (coordinator.hasAndroidDevice || coordinator.adbState.isUnauthorized || coordinator.adbState.isUnavailable) {
+                       coordinator.selectedDevice?.kind != .iPhone {
                         ADBSetupCardView(
                             adbState: coordinator.adbState,
                             onDismiss: { coordinator.dismissADBSetupCard() }

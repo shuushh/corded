@@ -88,6 +88,13 @@ int mtp_bridge_get_thumbnail(uint32_t bus_location,
                              uint32_t item_id,
                              unsigned char **out_data,
                              unsigned int *out_size);
+int mtp_bridge_get_partial_object(uint32_t bus_location,
+                                  uint8_t devnum,
+                                  uint32_t item_id,
+                                  uint64_t offset,
+                                  uint32_t max_bytes,
+                                  unsigned char **out_data,
+                                  unsigned int *out_size);
 void mtp_bridge_free_bytes(unsigned char *data);
 
 int mtp_bridge_download_file(uint32_t bus_location,
