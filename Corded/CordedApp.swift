@@ -58,9 +58,16 @@ struct CordedApp: App {
             MenuBarView(coordinator: coordinator)
                 .preferredColorScheme(effectiveColorScheme)
         } label: {
-            Label("Corded", systemImage: coordinator.progress.isTransferring
-                  ? "arrow.down.circle.dotted"
-                  : "iphone.and.arrow.forward")
+            if coordinator.progress.isTransferring {
+                Label("Corded", systemImage: "arrow.down.circle.dotted")
+            } else {
+                Label {
+                    Text("Corded")
+                } icon: {
+                    Image("MenuBarIcon")
+                        .renderingMode(.template)
+                }
+            }
         }
         .menuBarExtraStyle(.window)
     }
